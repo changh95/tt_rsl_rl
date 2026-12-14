@@ -22,8 +22,8 @@ commits ahead (`b61a24b` SAC + FlashSAC, `feb2267` PPO configuration checks #260
 `8945bdc` removal of unused `init_weights` #262; all committed 2026-11-10). They are not a release and `main` is still moving, so the
 pin stays on the tag; the PPO-related ones (#260/#265) are cheap to adopt later. Bump plan: when upstream tags a newer release, or at a
 phase boundary if the owner asks for `main`: replace `rsl_rl/` with that ref (BRIEF 3.1), update `version_pin.py`, re-check the
-`UPSTREAM_SEMANTICS.md` rows and re-run the parity/golden baselines. Still to compare with the version Isaac Lab pins
-(`pip show rsl-rl-lib` on the GPU host) before Phase 7.
+`UPSTREAM_SEMANTICS.md` rows and re-run the parity/golden baselines. Still to compare with the version Isaac Lab pins (`pip show rsl-rl-lib` on the GPU host) before Phase 7.
+**Update (2026-12-14):** Owner approved bumping upstream `rsl_rl/` to a SAC-enabled commit/release when Phase 8.7 SAC starts (`bump_to_main_for_sac`). Keep `v5.5.2` pinned through Phase 7 and perf work, then bump cleanly at Phase 8.7 start (updating `version_pin.py` and re-verifying all semantics/tests).
 
 ## ADR-0001 — Training backend (A: hand-written TTNN fwd/bwd, B: tt-train `ttml`)  — *Accepted: A (owner, 2026-11-10: "전부 승인", after the Phase 0 measurements below)*
 **Evidence (source-level survey: `TTNN_OP_SURVEY.md`; hardware measurements: the "MEASURED" block below).**

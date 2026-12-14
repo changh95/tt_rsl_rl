@@ -50,8 +50,18 @@ Per iteration (4096 robots, 98 304 samples), measured on the same task:
 | | iteration | CPU simulation | the algorithm (act, GAE, PPO update) |
 |---|---:|---:|---:|
 | upstream PPO on the CPU (8 iterations) | 3.93 s | 0.88 s | 3.05 s |
-| TT, one chip (60 iterations) | 1.35 s | 0.83 s | 0.51 s |
-| **TT, eight chips (the 1500-iteration run)** | **1.10 s** | 0.84 s | **0.27 s** |
+| TT, one chip (Galaxy, pre-opt, 60 iterations) | 1.35 s | 0.83 s | 0.51 s |
+| **TT, one chip (Desktop p150a, opt, full 1500-iteration run)** | **1.46 s** | 1.05 s | **0.41 s** |
+| **TT, eight chips (Galaxy 2x4, pre-opt, 1500-iteration run)** | **1.10 s** | 0.84 s | **0.27 s** |
+
+### Desktop p150a 1-chip full run (1500 iterations, 4096 robots, same global batch)
+
+Trained on a single Blackhole p150a (`1x1` mesh, traced + Quick-Win fp32 optimizations, 30 CPU MuJoCo threads, 147 M samples in 37.2 min; resumed cleanly at iteration 1000 via `--resume` after an interrupted session):
+* Deterministic evaluation (256 robots x 600 steps = 12 s per command, `eval_1chip_p150a.json`): **0 falls** across all commands; `0.4 m/s` -> **0.385 m/s**, `0.8 m/s` -> **0.731 m/s**, `(0.5 m/s, +0.4 rad/s)` -> **0.491 m/s, +0.377 rad/s**.
+* Velocity tracking error (`tracking_error_1chip_p150a.json`): 0.483 m/s (untrained) -> 0.549 m/s (iter 101, standing) -> 0.114 m/s (iter 201) -> **0.097 m/s / 0.063 rad/s** (iter 1500, 0 falls/robot-min).
+* Video: [`g1_1chip_p150a.mp4`](g1_1chip_p150a.mp4) (20 s, 1.5 MB) · 1-chip vs 8-chip curves: [`curves_1chip_vs_8chip.png`](curves_1chip_vs_8chip.png) (final return 81.2 vs 83.0 on the exact same global batch; the brief dip at iter 1001 is the random-episode-length warm-up on checkpoint resume).
+* Reproduce on a 1-chip host:
+  `scripts/tt_run.sh --chips 0 --timeout 7200 --tag g1_1chip -- python scripts/train_g1_demo.py --mesh 1x1 --envs 4096 --iterations 1500 --out docs/porting/demo_g1/tt_1chip_p150a`
 
 * The training part is 11.5x faster than on the CPU with eight chips (6x with one), and 1.9x faster than on one chip.
 * The whole iteration is only 1.2x faster than with one chip, because **the CPU simulation is 76 % of the run** (1259 of 1656 s) and does not shrink with the chips. With a larger batch the chips would help more

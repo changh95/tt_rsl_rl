@@ -19,6 +19,7 @@ Checkpoints (`model_<iteration>.pt`) are written in the upstream format; `play.p
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -35,15 +36,17 @@ from rsl_rl_tt.demos.mujoco_g1 import MujocoG1VecEnv  # noqa: E402
 
 
 def main() -> None:
+    default_mesh = os.environ.get("TT_MAX_MESH_SHAPE", "1x1")
+    default_threads = min(60, max(1, (os.cpu_count() or 8) - 2))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=("tt", "cpu"), default="tt", help="tt: TTPPO on the tray; cpu: upstream PPO")
-    ap.add_argument("--mesh", default="2x4", help="TT: mesh shape RxC of the chips of this job (2x4 = all eight; 1x2 with --chips 16,17; 1x1 with --chips 16)")
+    ap.add_argument("--backend", choices=("tt", "cpu"), default="tt", help="tt: TTPPO on Blackhole; cpu: upstream PPO")
+    ap.add_argument("--mesh", default=default_mesh, help="TT: mesh shape RxC of the chips of this job (1x1, 1x2, 1x4, 2x4; must match --chips of tt_run.sh)")
     ap.add_argument("--envs", type=int, default=4096, help="robots simulated in parallel (TT: a multiple of 32 x number of chips)")
     ap.add_argument("--iterations", type=int, default=1500)
     ap.add_argument("--steps", type=int, default=24, help="control steps (20 ms) per robot per iteration")
     ap.add_argument("--save-interval", type=int, default=100)
     ap.add_argument("--no-trace", action="store_true", help="TT: eager instead of traced (slower)")
-    ap.add_argument("--env-threads", type=int, default=60, help="threads of the multithreaded MuJoCo rollout")
+    ap.add_argument("--env-threads", type=int, default=default_threads, help="threads of the multithreaded MuJoCo rollout")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--log-dir", default=str(REPO / ".run" / "examples" / "g1_walk"), help="checkpoints and metrics.csv (not committed)")
     args = ap.parse_args()
