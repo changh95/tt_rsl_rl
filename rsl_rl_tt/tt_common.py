@@ -126,19 +126,20 @@ class TTContext:
         return ttnn.from_torch(host.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
 
     def download(self, dev: Any, *, op: str, batch_sharded: bool = True) -> torch.Tensor:
-        """Device tensor -> host float32: batch-sharded tensors are concatenated over dim 0, replicated ones return chip 0's copy."""
+        """Device tensor -> host float32: batch-sharded tensors are concatenated over dim 0, replicated ones read chip 0 only."""
         ttnn = self.ttnn
-        host = ttnn.to_torch(dev, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
-        self.host_ops.count(op, host.numel() * 4)
         if not batch_sharded and self.n_chips > 1:
-            host = host[: host.shape[0] // self.n_chips]
+            host = ttnn.to_torch(ttnn.get_device_tensors(dev)[0])
+        else:
+            host = ttnn.to_torch(dev, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        self.host_ops.count(op, host.numel() * 4)
         return host.to(torch.float32)
 
     # -- persistent buffers (trace-compatible state) ----------------------------------------------------------------------------
     def put(self, current: Any, new: Any) -> Any:
         """Device -> device: write `new` into the persistent tensor `current` IN PLACE (so its address, which traces capture, never changes).
-        `current is None` adopts `new` as the persistent tensor."""
-        if current is None:
+        `current is None` adopts `new` as the persistent tensor; `current is new` is a zero-copy no-op."""
+        if current is None or current is new:
             return new
         self.ttnn.copy(new, current)
         return current
@@ -202,10 +203,19 @@ class TTContext:
 
 
 # -- host-side padding helpers (staging; the device never sees unpadded data) ----------------------------------------------------
-def pad_matrix(m: torch.Tensor, rows: int, cols: int, fill: float = 0.0) -> torch.Tensor:
-    """Zero- (or `fill`-) pad a 2D tensor to [rows, cols]."""
-    out = torch.full((rows, cols), fill, dtype=torch.float32)
-    out[: m.shape[0], : m.shape[1]] = m.detach().to(torch.float32)
+def pad_matrix(m: torch.Tensor, rows: int, cols: int, fill: float = 0.0, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Zero- (or `fill`-) pad a 2D tensor to [rows, cols]; reuses `out` when provided with matching shape."""
+    if out is None or tuple(out.shape) != (rows, cols) or out.is_inference():
+        with torch.inference_mode(False):
+            out = torch.full((rows, cols), fill, dtype=torch.float32)
+    elif m.shape[0] < rows or m.shape[1] < cols:
+        with torch.no_grad():
+            if m.shape[1] < cols:
+                out[: m.shape[0], m.shape[1] :].fill_(fill)
+            if m.shape[0] < rows:
+                out[m.shape[0] :, :].fill_(fill)
+    with torch.no_grad():
+        out[: m.shape[0], : m.shape[1]] = m.detach().to(torch.float32)
     return out
 
 
@@ -263,32 +273,49 @@ def take_rows(w: torch.Tensor, rows: list, out_features: int) -> torch.Tensor:
     return w[rows, :out_features]
 
 
-def stage_obs_mixed(obs: Any, groups_1d: list[str], dim1_p: int, groups_2d: list[str], widths_2d: list[int]) -> torch.Tensor:
+def stage_obs_mixed(obs: Any, groups_1d: list[str], dim1_p: int, groups_2d: list[str], widths_2d: list[int], out: torch.Tensor | None = None) -> torch.Tensor:
     """H-3 for a model with image observations: [rows, dim1_p + sum(widths)]: the 1D groups concatenated (zero padded to dim1_p), then every 2D group flattened in torch's (c, y, x) order (each zero padded to its width)."""
     rows = obs[(groups_1d or groups_2d)[0]].shape[0]
-    buf = torch.zeros(rows, dim1_p + sum(widths_2d))
-    col = 0
-    for group in groups_1d:
-        part = obs[group]
-        buf[:, col : col + part.shape[1]] = part
-        col += part.shape[1]
-    col = dim1_p
-    for group, width in zip(groups_2d, widths_2d):
-        flat = obs[group].reshape(rows, -1)
-        buf[:, col : col + flat.shape[1]] = flat
-        col += width
+    total_w = dim1_p + sum(widths_2d)
+    if out is None or tuple(out.shape) != (rows, total_w) or out.is_inference():
+        with torch.inference_mode(False):
+            buf = torch.zeros(rows, total_w, dtype=torch.float32)
+    else:
+        buf = out
+    with torch.no_grad():
+        col = 0
+        for group in groups_1d:
+            part = obs[group]
+            buf[:, col : col + part.shape[1]] = part
+            col += part.shape[1]
+        if col < dim1_p and out is not None and buf is out:
+            buf[:, col:dim1_p].zero_()
+        col = dim1_p
+        for group, width in zip(groups_2d, widths_2d):
+            flat = obs[group].reshape(rows, -1)
+            buf[:, col : col + flat.shape[1]] = flat
+            if flat.shape[1] < width and out is not None and buf is out:
+                buf[:, col + flat.shape[1] : col + width].zero_()
+            col += width
     return buf
 
 
-def stage_obs(obs: Any, groups: list[str], dim_p: int) -> torch.Tensor:
+def stage_obs(obs: Any, groups: list[str], dim_p: int, out: torch.Tensor | None = None) -> torch.Tensor:
     """H-3: concatenate the selected observation groups into one zero-padded [rows, dim_p] float32 staging tensor."""
     rows = obs[groups[0]].shape[0]
-    buf = torch.zeros(rows, dim_p)
+    if out is None or tuple(out.shape) != (rows, dim_p) or out.is_inference():
+        with torch.inference_mode(False):
+            buf = torch.zeros(rows, dim_p, dtype=torch.float32)
+    else:
+        buf = out
     col = 0
-    for group in groups:
-        part = obs[group]
-        buf[:, col : col + part.shape[1]] = part
-        col += part.shape[1]
+    with torch.no_grad():
+        for group in groups:
+            part = obs[group]
+            buf[:, col : col + part.shape[1]] = part
+            col += part.shape[1]
+        if col < dim_p and out is not None and buf is out:
+            buf[:, col:].zero_()
     return buf
 
 
@@ -299,15 +326,50 @@ def unit_row(col: int, width: int = TILE) -> torch.Tensor:
     return row
 
 
-def pack_step_scalars(reward: torch.Tensor, done: torch.Tensor, time_out: torch.Tensor | None) -> torch.Tensor:
+def pack_step_scalars(reward: torch.Tensor, done: torch.Tensor, time_out: torch.Tensor | None, out: torch.Tensor | None = None) -> torch.Tensor:
     """H-1 staging of one env step: [num_envs, 32] with column 0 = reward, 1 = done, 2 = time_out (a single upload per step)."""
     n = reward.shape[0]
-    buf = torch.zeros(n, TILE)
-    buf[:, 0] = reward.to(torch.float32).reshape(n)
-    buf[:, 1] = done.to(torch.float32).reshape(n)
-    if time_out is not None:
-        buf[:, 2] = time_out.to(torch.float32).reshape(n)
+    if out is None or tuple(out.shape) != (n, TILE) or out.is_inference():
+        with torch.inference_mode(False):
+            buf = torch.zeros(n, TILE, dtype=torch.float32)
+    else:
+        buf = out
+    with torch.no_grad():
+        buf[:, 0] = reward.to(torch.float32).reshape(n)
+        buf[:, 1] = done.to(torch.float32).reshape(n)
+        if time_out is not None:
+            buf[:, 2] = time_out.to(torch.float32).reshape(n)
+        else:
+            buf[:, 2].zero_()
     return buf
+
+
+class LazyPolicyProxy:
+    """Proxy returned by `get_policy()` so `OnPolicyRunner.learn()`'s per-iteration `.output_std` read never triggers a full device -> host weight download;
+    any other access (`__call__`, `state_dict`, `to`, `as_jit`, `as_onnx`, ...) syncs only the actor/student mirror once."""
+
+    def __init__(self, sync_fn: Any, mirror: Any) -> None:
+        object.__setattr__(self, "_sync_fn", sync_fn)
+        object.__setattr__(self, "_mirror", mirror)
+
+    @property
+    def __class__(self):
+        return self._mirror.__class__
+
+    @property
+    def output_std(self):
+        return self._mirror.output_std
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._sync_fn()
+        return self._mirror(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        self._sync_fn()
+        return getattr(self._mirror, name)
+
+    def __repr__(self) -> str:
+        return repr(self._mirror)
 
 
 class SectionTimer:

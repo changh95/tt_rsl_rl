@@ -60,3 +60,15 @@ matplotlib, pandas, pyyaml, seaborn (+ contourpy, cycler, fonttools, kiwisolver,
 | `TT_VISIBLE_DEVICES` ID space | An integer token is a **0-based index into the nodes sorted by PCI BDF**, NOT the `/dev/tenstorrent/N` number (UMD `pci_device.cpp:265-325`; tt-metal's own tests say "logical IDs (BDF-sorted indices)"). `TT_METAL_VISIBLE_DEVICES` is a dead variable. So `scripts/tray_env.sh` uses **full BDF tokens** (typos fail closed). |
 | What `TT_VISIBLE_DEVICES` does NOT guarantee | UMD enumeration briefly open()s/closes every `/dev/tenstorrent/*` node before filtering. Resolved by ADR-0005 option II: every job runs in a private user+mount namespace where `/dev/tenstorrent` lists only the selected chips (`scripts/ns_mask_dev.sh`), so no other tray's node exists for it. |
 | Tray mesh shape | not confirmed on hardware. Source reading: metal's auto-discovery over 8 visible chips infers **2x4** (a `1x8` request is placed in ring order); fabric bring-up on a tray subset is the main unknown (survey Q3). To be confirmed in the smoke test. |
+
+## Host A: Desktop (RTX 5090 + Blackhole p150a, Phase 0-b, 2026-12-14)
+| Item | Value |
+|------|-------|
+| OS / kernel | Ubuntu 22.04.5 LTS, Linux 6.8.0-149-generic |
+| CPU | AMD Ryzen 9 7950X (32 logical CPUs) |
+| NVIDIA GPU | GeForce RTX 5090 (32 GiB), driver 580.126.18 |
+| Tenstorrent hardware | 1x Blackhole p150a (PCIe x16, compute grid 11x10, 8 DRAM channels), mesh `1x1` |
+| KMD / firmware | `tenstorrent` KMD 2.12.0, firmware bundle 19.15.0 |
+| ttnn / sfpi | PyPI wheel `ttnn==0.81.1` + venv-local `sfpi 7.89.0` (verified working with KMD 2.12.0 / FW 19.15.0) |
+| Host device config | Git-ignored `scripts/host_env.local.sh` (template `scripts/host_env.example.sh`), loaded by `scripts/tray_env.sh` and `.claude/hooks/tray_guard.py`; `unshare -Urm` namespace masking verified |
+| Isaac Sim / Lab | Isaac Sim 5.1.0-rc.19 present; Isaac Lab not installed yet (deferred to Phase 7) |

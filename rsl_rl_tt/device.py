@@ -43,6 +43,7 @@ GUARDED_ENV = (
     "TT_ALLOWED_DEV_NODES",
     "TT_TRAY_CHIPS",
     "TT_VISIBLE_DEVICES",
+    "TT_HOST_CONFIG",
     "TT_MESH_ID",
     "TT_MESH_HOST_RANK",
     "TT_MESH_GRAPH_DESC_PATH",
@@ -76,7 +77,7 @@ class TrayConfig:
 # ----------------------------------------------------------------------------------------------------------------------
 # (a) environment
 # ----------------------------------------------------------------------------------------------------------------------
-def load_expected_env(chips: str | None = None, tray_env: Path = TRAY_ENV) -> dict[str, str | None]:
+def load_expected_env(chips: str | None = None, tray_env: Path = TRAY_ENV, host_config: Path | None = None) -> dict[str, str | None]:
     """Evaluate `scripts/tray_env.sh` in a clean sub-shell and return the guarded variables (None = must be unset)."""
     script = (
         'source "$1" || exit 3; shift; '
@@ -85,6 +86,8 @@ def load_expected_env(chips: str | None = None, tray_env: Path = TRAY_ENV) -> di
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")}
     if chips is not None:
         env["TT_TRAY_CHIPS"] = chips
+    if host_config is not None:
+        env["TT_HOST_CONFIG"] = str(host_config)
     proc = subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", "-c", script, "_", str(tray_env), *GUARDED_ENV],
         env=env,

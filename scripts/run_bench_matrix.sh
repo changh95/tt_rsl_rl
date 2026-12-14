@@ -10,6 +10,7 @@
 set -u
 cd "$(dirname "$0")/.."
 source .venv/bin/activate
+CHIP0="${TT_SINGLE_CHIP:-$(bash -c 'source scripts/tray_env.sh >/dev/null && printf %s "$TT_FIRST_CHIP"')}"
 OUT=docs/porting/measurements
 mkdir -p "$OUT" .run
 
@@ -19,7 +20,7 @@ for envs in 4096 16384 65536; do
     for mb in 4 16; do
       echo "== $name  mini-batches=$mb  $(date +%T)"
       # shellcheck disable=SC2086
-      scripts/tt_run.sh --chips 16 --timeout 1500 --tag "$name" -- python scripts/bench_matrix.py --backend tt --trace --envs "$envs" --hidden $hid \
+      scripts/tt_run.sh --chips "$CHIP0" --timeout 1500 --tag "$name" -- python scripts/bench_matrix.py --backend tt --trace --envs "$envs" --hidden $hid \
         --iters 3 --warmup 2 --mini-batches "$mb" --out "$OUT/${name}_mb${mb}.json" "$@" > ".run/${name}.mb${mb}.log" 2>&1
       rc=$?
       if [ "$rc" -eq 124 ]; then echo "TIMEOUT in $name (BRIEF 2-6): stopping, nothing else is started"; exit 124; fi

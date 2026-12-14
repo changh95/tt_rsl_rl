@@ -25,8 +25,27 @@ EXPERIMENTS = REPO.parent  # sibling trees (tt-metal builds, other people's expe
 SCRATCH = Path(f"/tmp/claude-{os.getuid()}")
 PIDS_FILE = REPO / ".run" / "pids"
 VENV = REPO / ".venv"
-ALLOWED_NODES = {f"/dev/tenstorrent/{i}" for i in range(16, 24)}  # TRAY_ID=3
+HOST_ENV = REPO / "scripts" / "host_env.local.sh"
 MAX_DEPTH = 6
+
+
+def _load_allowed_nodes(host_env: Path = HOST_ENV) -> set[str]:
+    """Parse TT_ALLOWED_DEV_NODES from scripts/host_env.local.sh (fail-closed: empty set if missing/unreadable)."""
+    try:
+        text = host_env.read_text()
+    except OSError:
+        return set()
+    m = re.search(r'(?:^|\n)\s*(?:export\s+)?TT_ALLOWED_DEV_NODES\s*=\s*"([^"]*)"', text)
+    if not m:
+        return set()
+    nodes = set()
+    for tok in m.group(1).split():
+        if re.fullmatch(r"/dev/tenstorrent/\d+", tok):
+            nodes.add(tok)
+    return nodes
+
+
+ALLOWED_NODES = _load_allowed_nodes()
 
 
 # ====================================================================================================================
@@ -363,6 +382,8 @@ def protected_write_reason(p: str, glob: bool):
         return "`.claude/**` is owner-controlled (BRIEF 2, Phase 0-2)"
     if hits(p, glob, REPO / "scripts" / "tray_env.sh"):
         return "`scripts/tray_env.sh` is owner-controlled (BRIEF 2, Phase 0-2)"
+    if hits(p, glob, REPO / "scripts" / "host_env.local.sh"):
+        return "`scripts/host_env.local.sh` is owner-controlled (BRIEF 2, Phase 0-b)"
     if hits(p, glob, EXPERIMENTS) and not under(literal_prefix(p, glob), REPO):
         return "trees next to this repo (tt-metal builds, other experiments) must not be modified (BRIEF 2-5, 2-7)"
     if re.match(r"^/(proc|sys)(/|$)", p):
@@ -598,7 +619,7 @@ def parse_tt_run(args):
     while i < len(args):
         if args[i] == "--":
             return args[i + 1 :]
-        if args[i] in ("--timeout", "--grace", "--wait", "--tag"):
+        if args[i] in ("--timeout", "--grace", "--wait", "--tag", "--chips"):
             i += 2
         elif args[i].startswith("-"):
             i += 1
@@ -701,7 +722,8 @@ def check_device_args(name: str, args, ctx: Ctx) -> None:
                 continue
         for m in re.findall(r"/dev/tenstorrent[^\s,:;'\"]*", a):
             if m not in ALLOWED_NODES:
-                ctx.block(f"'{m}' is not one of the 8 allowed nodes /dev/tenstorrent/16..23 (BRIEF 2-1: other chips: no open/reset/query)")
+                allowed = ", ".join(sorted(ALLOWED_NODES)) or "<none configured in scripts/host_env.local.sh>"
+                ctx.block(f"'{m}' is not one of the allowed nodes ({allowed}) (BRIEF 2-1: other chips: no open/reset/query)")
 
 
 def check_command(name: str, exp: str, args, ctx: Ctx) -> None:
@@ -879,8 +901,12 @@ def check_git(args, ctx: Ctx) -> None:
     if sub in GIT_PATH_MUTATORS:  # `git checkout -- .claude/x`, `git restore scripts/tray_env.sh` ... bypass the edit protection
         for a in rest:
             p, glob = norm(a, replace(ctx, cwd=cwd)) if not a.startswith("-") else (None, False)
-            if p and (hits(p, glob, REPO / ".claude") or hits(p, glob, REPO / "scripts" / "tray_env.sh")):
-                ctx.block(f"`git {sub}` on '{a}': `.claude/**` and `scripts/tray_env.sh` are owner-controlled (BRIEF 2, Phase 0-2)")
+            if p and (
+                hits(p, glob, REPO / ".claude")
+                or hits(p, glob, REPO / "scripts" / "tray_env.sh")
+                or hits(p, glob, REPO / "scripts" / "host_env.local.sh")
+            ):
+                ctx.block(f"`git {sub}` on '{a}': `.claude/**`, `scripts/tray_env.sh` and `scripts/host_env.local.sh` are owner-controlled (BRIEF 2, Phase 0-2/0-b)")
     if sub == "push":
         check_git_push(rest, ctx)
     elif sub == "remote" and rest and rest[0] in ("add", "remove", "rm", "rename", "set-url", "set-head", "set-branches", "prune", "update"):

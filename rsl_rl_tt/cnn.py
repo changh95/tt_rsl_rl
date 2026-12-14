@@ -117,9 +117,32 @@ class TTCNN:
                     if key not in self.geom:
                         self.geom[key] = _Geometry(ctx, b, *op["hw_in"], op["k"], op["s"], *op["p"])
         self._pad_rows: dict[tuple, Any] = {}
+        # Preallocate every constant padding row BEFORE any trace can be captured (TTNN_ISSUES T-15):
+        # conv uses (cin_p, 0.0) in forward/backward; maxpool uses (c_p, PAD_MAX) in forward and (c_p, 0.0) in backward.
+        cur_c = in_channels
+        for op in self.ops:
+            if op["op"] == "conv":
+                self._alloc_pad_row(pad_up(op["cin"]), 0.0)
+                cur_c = op["cout"]
+            elif op["op"] == "maxpool":
+                self._alloc_pad_row(pad_up(cur_c), PAD_MAX)
+                self._alloc_pad_row(pad_up(cur_c), 0.0)
         self.w: list[Any] = [None] * len(self.convs)
         self.b: list[Any] = [None] * len(self.convs)
         self.sync_from_torch()
+
+    def _alloc_pad_row(self, c: int, pad_value: float) -> None:
+        key = (c, pad_value)
+        if key in self._pad_rows:
+            return
+        ctx = self.ctx
+        ttnn = ctx.ttnn
+        pad = ctx.upload(torch.full((1, c), pad_value), op="H-6", batch_sharded=False)
+        p1 = ttnn.typecast(pad, ttnn.bfloat16)
+        q1 = ttnn.subtract(pad, ttnn.typecast(p1, ttnn.float32))
+        p2 = ttnn.typecast(q1, ttnn.bfloat16)
+        p3 = ttnn.typecast(ttnn.subtract(q1, ttnn.typecast(p2, ttnn.float32)), ttnn.bfloat16)
+        self._pad_rows[key] = ttnn.to_layout(ttnn.concat([p1, p2, p3], dim=1), ttnn.ROW_MAJOR_LAYOUT)
 
     # -- parameters ---------------------------------------------------------------------------------------------------------------------------
     def _cin_p(self, op: dict) -> int:
@@ -206,12 +229,7 @@ class TTCNN:
         table = ttnn.to_layout(ttnn.concat([h1, h2, h3], dim=1), ttnn.ROW_MAJOR_LAYOUT)
         key = (c, pad_value)
         if key not in self._pad_rows:
-            pad = ctx.upload(torch.full((1, c), pad_value), op="H-6", batch_sharded=False)
-            p1 = ttnn.typecast(pad, ttnn.bfloat16)
-            q1 = ttnn.subtract(pad, ttnn.typecast(p1, ttnn.float32))
-            p2 = ttnn.typecast(q1, ttnn.bfloat16)
-            p3 = ttnn.typecast(ttnn.subtract(q1, ttnn.typecast(p2, ttnn.float32)), ttnn.bfloat16)
-            self._pad_rows[key] = ttnn.to_layout(ttnn.concat([p1, p2, p3], dim=1), ttnn.ROW_MAJOR_LAYOUT)
+            raise RuntimeError(f"TTCNN pad row {key} was not preallocated in __init__ (TTNN_ISSUES T-15)")
         return ttnn.concat([table, self._pad_rows[key]], dim=0)
 
     def _gather(self, table: Any, idx: Any, n_out: int, c: int) -> Any:
@@ -263,14 +281,13 @@ class TTCNN:
                 cache.append({"op": op, "geom": geom, "patches": patches})
                 x = z
             elif op["op"] == "act":
-                prev = x
                 if op["act"] == "elu":
-                    x = ttnn.elu(prev, alpha=1.0)
+                    x = ttnn.elu(x, alpha=1.0)
                 elif op["act"] == "relu":
-                    x = ttnn.relu(prev)
+                    x = ttnn.relu(x)
                 elif op["act"] == "tanh":
-                    x = ttnn.tanh(prev)
-                cache.append({"op": op, "z": prev, "a": x})
+                    x = ttnn.tanh(x)
+                cache.append({"op": op, "a": x})
             elif op["op"] == "maxpool":
                 geom = self.geom[(batch, op["hw_in"], op["k"], op["s"], op["p"])]
                 parts = self._patches(geom, x, PAD_MAX)
@@ -297,16 +314,17 @@ class TTCNN:
         g = ttnn.reshape(d_latent, (batch * h * w, self.out_c_p))
         grads: list = [None] * (2 * len(self.convs))
         first_conv = self.convs[0]
+        U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         for entry in reversed(cache):
             op = entry["op"]
             if op["op"] == "act":
-                z, a = entry["z"], entry["a"]
+                a = entry["a"]
                 if op["act"] == "elu":
-                    g = ttnn.multiply(g, ttnn.exp(ttnn.minimum(z, 0.0)))
+                    g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.ADD_UNARY_SFPU, 1.0), U(UT.RELU_MAX, 1.0)])
                 elif op["act"] == "tanh":
-                    g = ttnn.multiply(g, ttnn.subtract(1.0, ttnn.square(a)))
+                    g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.SQUARE), U(UT.NEG), U(UT.ADD_UNARY_SFPU, 1.0)])
                 elif op["act"] == "relu":
-                    g = ttnn.multiply(g, ttnn.gt(z, 0.0))
+                    g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.GTZ)])
             elif op["op"] == "maxpool":
                 geom, parts, out = entry["geom"], entry["parts"], entry["out"]
                 taken, dparts = None, []

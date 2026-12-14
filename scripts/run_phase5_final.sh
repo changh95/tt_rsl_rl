@@ -7,6 +7,7 @@
 set -u
 cd "$(dirname "$0")/.."
 source .venv/bin/activate
+CHIP0="${TT_SINGLE_CHIP:-$(bash -c 'source scripts/tray_env.sh >/dev/null && printf %s "$TT_FIRST_CHIP"')}"
 OUT=docs/porting/measurements
 
 step() { # name command...
@@ -19,12 +20,12 @@ step() { # name command...
 step matrix scripts/run_bench_matrix.sh
 step small scripts/run_bench_small.sh
 for envs in 4096 65536; do
-  step "profile $envs" scripts/tt_run.sh --chips 16 --timeout 900 --tag "prof_final_$envs" -- python scripts/bench_matrix.py --backend tt --trace --profile --envs "$envs" \
+  step "profile $envs" scripts/tt_run.sh --chips "$CHIP0" --timeout 900 --tag "prof_final_$envs" -- python scripts/bench_matrix.py --backend tt --trace --profile --envs "$envs" \
     --hidden 512 256 128 --iters 3 --warmup 2 --out "$OUT/bench_tt_trace_profile_${envs}_512-256-128.json"
 done
-step "traced training (3 envs x 3 seeds)" scripts/tt_run.sh --chips 16 --timeout 3600 --tag train_trace_final -- python scripts/train_tt.py --trace \
+step "traced training (3 envs x 3 seeds)" scripts/tt_run.sh --chips "$CHIP0" --timeout 3600 --tag train_trace_final -- python scripts/train_tt.py --trace \
   --out docs/porting/tt_runs_trace --runs-dir .run/tt_runs_trace
-step "phase 2-4 device suites" scripts/tt_run.sh --chips 16 --timeout 900 --tag p5reg_final -- python -m pytest -m tt tests/tt/test_tt_modules.py tests/tt/test_tt_rollout.py \
+step "phase 2-4 device suites" scripts/tt_run.sh --chips "$CHIP0" --timeout 900 --tag p5reg_final -- python -m pytest -m tt tests/tt/test_tt_modules.py tests/tt/test_tt_rollout.py \
   tests/tt/test_tt_backward.py tests/tt/test_tt_update.py tests/tt/test_tt_checkpoint.py -q -p no:cacheprovider
-step "trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p5trace_final -- python -m pytest -m tt tests/tt/test_tt_trace.py -q -p no:cacheprovider
+step "trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p5trace_final -- python -m pytest -m tt tests/tt/test_tt_trace.py -q -p no:cacheprovider
 echo "phase 5 final chain done $(date +%T)"

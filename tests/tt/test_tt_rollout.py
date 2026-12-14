@@ -121,6 +121,30 @@ def test_std_mirror_and_policy_export_path_work_without_an_update(tt_mesh, tmp_p
     assert out.shape == (env.num_envs, 12)
 
 
+def test_get_policy_output_std_does_not_download_weights(tt_mesh):
+    """OnPolicyRunner.learn() reads `alg.get_policy().output_std` every iteration: it must not trigger H-6 weight downloads,
+    and accessing actor weights/inference through `get_policy()` must sync only the actor (never the critic)."""
+    spec = small_spec("tracking12")
+    env = make_env("tracking12", spec.num_envs, seed=0)
+    cfg = make_train_cfg("tracking12", spec, logger=None)
+    cfg["algorithm"]["class_name"] = "rsl_rl_tt.ppo:TTPPO"
+    cfg["algorithm"]["tt_cfg"] = {"mesh_shape": test_mesh_shape()}
+    runner = OnPolicyRunner(env, cfg, log_dir=None, device="cpu")
+    alg = runner.alg
+    alg.ctx.host_ops.reset()
+    runner.learn(num_learning_iterations=2)
+    assert alg._actor_stale and alg._critic_stale
+    assert alg.ctx.host_ops.calls.get("H-6", 0) == 0, f"learn() downloaded weights during logging: {alg.ctx.host_ops}"
+    alg.ctx.host_ops.reset()
+    std = alg.get_policy().output_std
+    assert std.shape == (1, env.num_actions) and dict(alg.ctx.host_ops.calls) == {}
+    assert alg._actor_stale and alg._critic_stale
+    _ = alg.get_policy().state_dict()
+    assert not alg._actor_stale and alg._critic_stale and alg.ctx.host_ops.calls["H-6"] > 0
+    alg.save()
+    assert not alg._critic_stale and not alg._optimizer_stale
+
+
 @pytest.mark.parametrize(
     "spec_kwargs, match",
     [

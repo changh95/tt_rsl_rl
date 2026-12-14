@@ -35,8 +35,8 @@ def test_exactly_the_selected_nodes_are_open(tt_mesh):
 
     assert list_open_tt_nodes() == {f"/dev/tenstorrent/{c}" for c in tt_mesh.cfg.chips}
     assert len(tt_mesh.cfg.chips) == N
-    if N == 8:
-        assert set(tt_mesh.cfg.chips) == set(range(16, 24))
+    if N == len(tt_mesh.cfg.node_bdfs):
+        assert set(tt_mesh.cfg.chips) == set(tt_mesh.cfg.node_bdfs)
 
 
 @pytest.mark.parametrize("shape", [(512, 256), (64, 128), (1, 256), (1, 1)])

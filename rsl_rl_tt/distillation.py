@@ -33,7 +33,7 @@ from rsl_rl_tt.device import acquire_tray_mesh
 from rsl_rl_tt.modules import TTMLPModel
 from rsl_rl_tt.optim import TTAdam, clip_grad_norm
 from rsl_rl_tt.traced import CAPTURED_TRACES as _CAPTURED_TRACES, TraceMixin
-from rsl_rl_tt.tt_common import SectionTimer, TTContext, pad_matrix
+from rsl_rl_tt.tt_common import LazyPolicyProxy, SectionTimer, TTContext, pad_matrix
 
 
 class TTDistillationStorage:
@@ -201,8 +201,7 @@ class TTDistillation(TraceMixin, Distillation):
             self.optimizer.state[p] = {"step": torch.tensor(float(self.adam.t)), "exp_avg": host[0].clone(), "exp_avg_sq": host[1].clone()}
 
     def get_policy(self):
-        self.sync_to_torch()
-        return super().get_policy()
+        return LazyPolicyProxy(self.sync_to_torch, self._raw_student)
 
     def save(self) -> dict:
         self.sync_to_torch(optimizer=True)

@@ -9,6 +9,7 @@
 set -u
 cd "$(dirname "$0")/.."
 source .venv/bin/activate
+CHIP0="${TT_SINGLE_CHIP:-$(bash -c 'source scripts/tray_env.sh >/dev/null && printf %s "$TT_FIRST_CHIP"')}"
 OUT=docs/porting/measurements
 mkdir -p "$OUT" .run
 
@@ -17,7 +18,7 @@ for envs in 256 1024; do
     name="${envs}_${hid// /-}"
     echo "== TT traced $name  $(date +%T)"
     # shellcheck disable=SC2086
-    scripts/tt_run.sh --chips 16 --timeout 600 --tag "small_tt_$name" -- python scripts/bench_matrix.py --backend tt --trace --envs "$envs" --hidden $hid --iters 5 --warmup 2 \
+    scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag "small_tt_$name" -- python scripts/bench_matrix.py --backend tt --trace --envs "$envs" --hidden $hid --iters 5 --warmup 2 \
       --out "$OUT/bench_tt_trace_${name}_mb4.json" > ".run/small_tt_$name.log" 2>&1
     rc=$?; if [ "$rc" -eq 124 ]; then echo "TIMEOUT (BRIEF 2-6): stopping"; exit 124; fi; [ "$rc" -eq 0 ] || { echo "FAILED rc=$rc $name"; exit "$rc"; }
     echo "== CPU $name  $(date +%T)"
@@ -28,7 +29,7 @@ for hid in "512 256 128" "1024 1024 512"; do
   name="4096_${hid// /-}"
   echo "== TT eager $name  $(date +%T)"
   # shellcheck disable=SC2086
-  scripts/tt_run.sh --chips 16 --timeout 900 --tag "eager_$name" -- python scripts/bench_matrix.py --backend tt --envs 4096 --hidden $hid --iters 3 --warmup 2 \
+  scripts/tt_run.sh --chips "$CHIP0" --timeout 900 --tag "eager_$name" -- python scripts/bench_matrix.py --backend tt --envs 4096 --hidden $hid --iters 3 --warmup 2 \
     --out "$OUT/bench_tt_eager_${name}.json" > ".run/eager_$name.log" 2>&1
   rc=$?; if [ "$rc" -eq 124 ]; then echo "TIMEOUT (BRIEF 2-6): stopping"; exit 124; fi; [ "$rc" -eq 0 ] || { echo "FAILED rc=$rc eager $name"; exit "$rc"; }
 done

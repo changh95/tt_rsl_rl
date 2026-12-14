@@ -15,21 +15,20 @@
   },
   "permissions": {
     "deny": [
-      "Edit(//home/ttuser/experiments/rsl_rl/.claude/**)",
-      "Write(//home/ttuser/experiments/rsl_rl/.claude/**)",
-      "NotebookEdit(//home/ttuser/experiments/rsl_rl/.claude/**)",
-      "Edit(//home/ttuser/experiments/rsl_rl/scripts/tray_env.sh)",
-      "Write(//home/ttuser/experiments/rsl_rl/scripts/tray_env.sh)",
       "Edit(/.claude/**)",
       "Write(/.claude/**)",
       "NotebookEdit(/.claude/**)",
       "Edit(/scripts/tray_env.sh)",
       "Write(/scripts/tray_env.sh)",
+      "Edit(/scripts/host_env.local.sh)",
+      "Write(/scripts/host_env.local.sh)",
       "Edit(.claude/**)",
       "Write(.claude/**)",
       "NotebookEdit(.claude/**)",
       "Edit(scripts/tray_env.sh)",
-      "Write(scripts/tray_env.sh)"
+      "Write(scripts/tray_env.sh)",
+      "Edit(scripts/host_env.local.sh)",
+      "Write(scripts/host_env.local.sh)"
     ]
   }
 }
