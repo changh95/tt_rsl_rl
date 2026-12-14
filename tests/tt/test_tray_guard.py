@@ -31,6 +31,11 @@ def verdict(cmd: str, cwd: Path | str = REPO) -> list[str]:
     return ctx.reasons
 
 
+_ACTIVE_ALLOWED = sorted(guard.ALLOWED_NODES)
+_ALLOW_0 = _ACTIVE_ALLOWED[0] if _ACTIVE_ALLOWED else "/dev/tenstorrent/16"
+_ALLOW_LAST = _ACTIVE_ALLOWED[-1] if _ACTIVE_ALLOWED else "/dev/tenstorrent/23"
+_FOREIGN = [f"/dev/tenstorrent/{i}" for i in (99, 24, 15, 1) if f"/dev/tenstorrent/{i}" not in guard.ALLOWED_NODES]
+
 BLOCKED = [
     # -- hardware tools (BRIEF 2-4), in every position a command can hide
     "tt-smi",
@@ -70,15 +75,15 @@ BLOCKED = [
     "python -c \"import subprocess; subprocess.run(['tt-smi'])\"",
     "echo 'unterminated; tt-smi -r",
     # -- other chips (BRIEF 2-1)
-    "cat /dev/tenstorrent/0",
+    f"cat {_FOREIGN[0]}",
     "ls /dev/tenstorrent",
     "ls /dev/tenstorrent/*",
-    "stat /dev/tenstorrent/24",
-    "stat /dev/tenstorrent/1",
-    "stat /dev/tenstorrent/15",
+    f"stat {_FOREIGN[1]}",
+    f"stat {_FOREIGN[2]}",
+    f"stat {_FOREIGN[3]}",
     "for i in 16 17; do stat /dev/tenstorrent/$i; done",
-    "echo x > /dev/tenstorrent/16",
-    "fuser -k /dev/tenstorrent/16",
+    f"echo x > {_ALLOW_0}",
+    f"fuser -k {_ALLOW_0}",
     # -- name-based killing (BRIEF 2-5)
     "pkill python",
     "killall -9 python3",
@@ -100,7 +105,9 @@ BLOCKED = [
     "sed -i s/a/b/ .claude/settings.json",
     "echo x > .claude/hooks/tray_guard.py",
     "echo x >> scripts/tray_env.sh",
+    "echo x >> scripts/host_env.local.sh",
     "echo x | tee scripts/tray_env.sh",
+    "echo x | tee scripts/host_env.local.sh",
     "cp foo .claude/settings.json",
     "chmod +x .claude/hooks/tray_guard.sh",
     "rm .claude/settings.json",
@@ -215,10 +222,8 @@ ALLOWED = [
     "git add .claude scripts && git commit -m 'update safety net'",
     "git diff -- .claude/settings.json",
     "git stash list",
-    # -- the 8 allowed nodes
-    "stat /dev/tenstorrent/16",
-    "ls -l /dev/tenstorrent/16 /dev/tenstorrent/23",
-    "for n in /dev/tenstorrent/16 /dev/tenstorrent/17; do stat $n; done",
+    # -- this host's allowed nodes (read-only metadata)
+    *([f"stat {_ALLOW_0}", f"ls -l {_ALLOW_0} {_ALLOW_LAST}", f"for n in {_ALLOW_0} {_ALLOW_LAST}; do stat $n; done"] if _ACTIVE_ALLOWED else []),
     # -- git on origin
     "git push origin tt/phase-0",
     "git push -u origin tt/phase-0",
@@ -323,3 +328,16 @@ def test_hook_fails_closed_on_garbage_input():
 def test_hook_scripts_are_executable():
     assert os.access(HOOK_SH, os.X_OK)
     assert sys.version_info >= (3, 9)
+
+
+def test_load_allowed_nodes_parses_host_config_and_fails_closed(tmp_path):
+    cfg1 = tmp_path / "one.sh"
+    cfg1.write_text('export TT_ALLOWED_DEV_NODES="/dev/tenstorrent/0"\n')
+    assert guard._load_allowed_nodes(cfg1) == {"/dev/tenstorrent/0"}
+    cfg8 = tmp_path / "eight.sh"
+    cfg8.write_text('export TT_ALLOWED_DEV_NODES="/dev/tenstorrent/16 /dev/tenstorrent/17 /dev/tenstorrent/23"\n')
+    assert guard._load_allowed_nodes(cfg8) == {"/dev/tenstorrent/16", "/dev/tenstorrent/17", "/dev/tenstorrent/23"}
+    assert guard._load_allowed_nodes(tmp_path / "missing.sh") == set()
+    bad = tmp_path / "bad.sh"
+    bad.write_text('export TT_ALLOWED_DEV_NODES="/dev/tenstorrent/* /etc/passwd"\n')
+    assert guard._load_allowed_nodes(bad) == set()

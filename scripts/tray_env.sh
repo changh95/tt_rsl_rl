@@ -1,29 +1,48 @@
 # shellcheck shell=bash
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# tray_env.sh -- the ONLY place that sets device-selection environment variables (BRIEF 2-2, Phase 0 step 2).
+# tray_env.sh -- the ONLY place that sets device-selection environment variables (BRIEF 2-2, Phase 0 / 0-b).
 #
 #   * SOURCE it (scripts/tt_run.sh does); never execute it. rsl_rl_tt/device.py re-evaluates this file in a clean
 #     sub-shell and refuses to open anything if the live environment differs from it.
 #   * OWNER-CONTROLLED: do not edit without the owner's approval (permissions.deny + tray_guard hook enforce this).
-#
-# Tray 3 = /dev/tenstorrent/16 .. 23 (8 chips). Nothing else may ever be used (BRIEF 2-1).
+#   * Host-specific device allow-list (TT_TRAY_ID, TT_TRAY_NODE_BDFS, TT_ALLOWED_DEV_NODES, TT_DEFAULT_CHIPS) lives
+#     in the git-ignored `scripts/host_env.local.sh` (see `scripts/host_env.example.sh`). Fails closed if absent.
 #
 # Why BDF tokens: an integer in TT_VISIBLE_DEVICES is NOT a /dev/tenstorrent/N number; it is an index into the nodes sorted by
 # PCI BDF (see docs/porting/TTNN_OP_SURVEY.md item 11). Full BDFs select exactly one chip and a typo fails closed.
-# The node -> BDF map below was read on 2026-11-10 from /sys/class/tenstorrent/tenstorrent!N/device (symlink read only, no
-# device open); device.py re-verifies it on every open.
+# device.py re-verifies every node -> BDF mapping via read-only sysfs on every open.
 
 _tray_env_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export TT_RSL_RL_ROOT="$(cd "$_tray_env_dir/.." && pwd)"
 
-export TT_TRAY_ID=3
-export TT_TRAY_NODE_BDFS="16=0000:c1:00.0 17=0000:c2:00.0 18=0000:c3:00.0 19=0000:c4:00.0 20=0000:c5:00.0 21=0000:c6:00.0 22=0000:c7:00.0 23=0000:c8:00.0"
-export TT_ALLOWED_DEV_NODES="/dev/tenstorrent/16 /dev/tenstorrent/17 /dev/tenstorrent/18 /dev/tenstorrent/19 /dev/tenstorrent/20 /dev/tenstorrent/21 /dev/tenstorrent/22 /dev/tenstorrent/23"
+_host_cfg="${TT_HOST_CONFIG:-$_tray_env_dir/host_env.local.sh}"
+if [ ! -r "$_host_cfg" ]; then
+    echo "tray_env: host config '$_host_cfg' not found (copy scripts/host_env.example.sh to scripts/host_env.local.sh); refusing" >&2
+    return 1 2>/dev/null || exit 1
+fi
+# shellcheck source=/dev/null
+. "$_host_cfg"
+unset _host_cfg TT_HOST_CONFIG
 
-# Which of the tray's chips this run may use (space/comma separated /dev node numbers). Default: all 8.
-# tt_run.sh --chips 16 (or 16,17) selects a subset for 1x1 / 1x2 bring-up; anything outside 16..23 is rejected.
-_chips="${TT_TRAY_CHIPS-16 17 18 19 20 21 22 23}"   # '-' (not ':-'): an explicitly EMPTY selection must be refused, not widened
+if [ -z "${TT_TRAY_ID+x}" ] || [ -z "${TT_TRAY_NODE_BDFS:-}" ] || [ -z "${TT_ALLOWED_DEV_NODES:-}" ]; then
+    echo "tray_env: host config must set TT_TRAY_ID, TT_TRAY_NODE_BDFS and TT_ALLOWED_DEV_NODES; refusing" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+_all_nodes=""
+_first_chip=""
+for _pair in $TT_TRAY_NODE_BDFS; do
+    _n="${_pair%%=*}"
+    _all_nodes="${_all_nodes:+$_all_nodes }$_n"
+    if [ -z "$_first_chip" ]; then _first_chip="$_n"; fi
+done
+export TT_FIRST_CHIP="$_first_chip"
+_default_chips="${TT_DEFAULT_CHIPS:-$_all_nodes}"
+
+# Which of this host's allowed chips this run may use (space/comma separated /dev node numbers). Default: all allowed chips.
+# tt_run.sh --chips <id>[,<id>...] selects a subset; anything outside TT_TRAY_NODE_BDFS is rejected.
+_chips="${TT_TRAY_CHIPS-$_default_chips}"   # '-' (not ':-'): an explicitly EMPTY selection must be refused, not widened
 _chips="${_chips//,/ }"
 _visible=""
 _seen=" "
@@ -33,7 +52,7 @@ for _c in $_chips; do
         if [ "${_pair%%=*}" = "$_c" ]; then _bdf="${_pair#*=}"; fi
     done
     if [ -z "$_bdf" ]; then
-        echo "tray_env: chip '$_c' is not one of the tray-$TT_TRAY_ID nodes (16..23); refusing" >&2
+        echo "tray_env: chip '$_c' is not one of the tray-$TT_TRAY_ID allowed nodes ($_all_nodes); refusing" >&2
         return 1 2>/dev/null || exit 1
     fi
     case "$_seen" in *" $_c "*) continue ;; esac
@@ -47,7 +66,7 @@ fi
 export TT_TRAY_CHIPS="${_seen# }"
 export TT_TRAY_CHIPS="${TT_TRAY_CHIPS% }"
 export TT_VISIBLE_DEVICES="$_visible"
-unset _chips _visible _seen _c _bdf _pair
+unset _chips _visible _seen _c _bdf _pair _n _all_nodes _first_chip _default_chips
 
 # These must stay unset: the single-process, single-tray path relies on metal's auto-discovery over the visible chips.
 # TT_METAL_VISIBLE_DEVICES has no effect in this tt-metal version (dead variable) and would only mislead.

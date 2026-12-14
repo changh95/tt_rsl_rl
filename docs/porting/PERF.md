@@ -30,6 +30,25 @@ configuration takes 14.9 s (16.0x; measured one revision earlier, before the GAE
 
 The remaining time is the `update`: 74-89 % of an iteration, compute / bandwidth bound (section 4).
 
+## 2b. Desktop p150a (1 chip, Phase 0-b baseline)
+
+Host A: Ubuntu 22.04.5 LTS, AMD Ryzen 9 7950X (32 threads), NVIDIA GeForce RTX 5090, one Blackhole p150a (PCIe x16, compute grid 11 x 10 = 110 cores vs Galaxy's 12 x 10 = 120, KMD 2.12.0, FW 19.15.0, ttnn 0.81.1, sfpi 7.89.0). Galaxy numbers above are kept untouched; raw data: `docs/porting/measurements/desktop_p150a_*.json`.
+
+| host | num_envs | hidden | TT ms | TT act | TT process | TT update | TT env-steps/s | vs Galaxy 1-chip |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| desktop-p150a | 4096 | [512, 256, 128] | 440 | 46 | 15 | 380 | 224 k | 0.98x |
+| desktop-p150a | 4096 | [1024, 1024, 512] | 876 | 72 | 15 | 789 | 112 k | 0.96x |
+| desktop-p150a | 16384 | [512, 256, 128] | 1552 | 158 | 34 | 1358 | 253 k | 1.06x |
+| desktop-p150a | 16384 | [1024, 1024, 512] | 3805 | 273 | 37 | 3492 | 103 k | 1.02x |
+| desktop-p150a | 65536 | [512, 256, 128] | 6021 | 732 | 69 | 5216 | 261 k | 1.09x |
+| desktop-p150a | 65536 | [1024, 1024, 512] | 15752 | 1920 | 70 | 13751 | 100 k | 1.26x |
+
+Section profile (`--profile`, `[512, 256, 128]`, ms per iteration):
+* 4096 envs (total 465 ms): update replay 363.1 (20x 18.15), act compute 19.5 (24x 0.81), process 18.0 (24x 0.75), act upload 15.9 (24x 0.66), shuffle 11.4, act download 9.3 (24x 0.39), normalizers 3.2, pack_table 2.7, compute_returns 2.7.
+* 65536 envs (total 6106 ms): update replay 4963.6 (20x 248.18), act compute 350.6 (24x 14.61), act upload 203.9 (24x 8.50), shuffle 184.0, act download 108.7 (24x 4.53), process 107.2 (24x 4.47), pack_table 39.3, compute_returns 34.8, normalizers 26.8.
+
+Faster host CPU / PCIe cuts `act` and `process` by ~30-55 % at 4096 envs compared to Galaxy, while the 11x10 compute grid makes the update ~14 % slower than Galaxy's 12x10 grid.
+
 ## 3. What the trace buys
 
 Eager TT (same code, `trace` off) vs traced, 4096 envs: [512, 256, 128]: 833 -> 447 ms (**1.87x**; update 715 -> 332, act 91 -> 79); [1024, 1024, 512]: 901 -> 913 ms (**1.0x**).

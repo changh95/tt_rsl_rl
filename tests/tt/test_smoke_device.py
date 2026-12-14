@@ -37,8 +37,8 @@ def test_one_chip_guarded_open_roundtrip_and_matmul():
         import ttnn
 
         mesh = tm.mesh_device
-        assert tm.cfg.chips == (16,)
-        assert list_open_tt_nodes() == {"/dev/tenstorrent/16"}, "exactly the selected node must be held"
+        assert len(tm.cfg.chips) == 1
+        assert list_open_tt_nodes() == set(tm.cfg.selected_nodes), "exactly the selected node must be held"
         report["arch"] = str(mesh.arch())
         report["grid"] = str(mesh.compute_with_storage_grid_size())
         report["dram_grid"] = str(mesh.dram_grid_size())
@@ -79,10 +79,11 @@ def test_one_chip_guarded_open_roundtrip_and_matmul():
     # Observed on the first run (2026-11-10): `close_mesh_device` does NOT release the /dev node; tt-metal tears the UMD cluster down at
     # process exit ("Closing devices in cluster" is logged after the test body). So we record what is still held and only require it
     # to stay inside the selection; one process = one open mesh, and tests share a session-scoped mesh rather than reopening.
+    selected = set(tm.cfg.selected_nodes)
     still_held = sorted(list_open_tt_nodes())
     report["fds_held_after_close"] = still_held
     print("fds still held after close_mesh_device:", still_held)
-    assert set(still_held) <= {"/dev/tenstorrent/16"}
+    assert set(still_held) <= selected
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / "smoke1_chip16.json").write_text(json.dumps(report, indent=2))
+    (RESULTS / f"smoke1_chip{tm.cfg.chips[0]}.json").write_text(json.dumps(report, indent=2))
     print("pid", os.getpid(), "done")

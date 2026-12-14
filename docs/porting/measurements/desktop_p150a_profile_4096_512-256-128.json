@@ -1,0 +1,90 @@
+{
+  "act_ms": 55.14324735850096,
+  "env_ms": 0.03462634049355984,
+  "process_ms": 17.191550927236676,
+  "returns_ms": 2.6800171472132206,
+  "update_ms": 389.4015960395336,
+  "total_ms": 465.0296971667558,
+  "env_steps_per_s": 211392.9510285641,
+  "sections": {
+    "update.minibatch.replay": {
+      "total_ms": 1089.1901664435863,
+      "calls": 60,
+      "ms_per_call": 18.15316944072644
+    },
+    "act.compute": {
+      "total_ms": 58.388406643643975,
+      "calls": 72,
+      "ms_per_call": 0.810950092272833
+    },
+    "process_env_step": {
+      "total_ms": 54.01383759453893,
+      "calls": 72,
+      "ms_per_call": 0.7501921888130406
+    },
+    "act.upload_obs": {
+      "total_ms": 47.78738203458488,
+      "calls": 72,
+      "ms_per_call": 0.6637136393692344
+    },
+    "update.shuffle_gather": {
+      "total_ms": 34.20819924212992,
+      "calls": 3,
+      "ms_per_call": 11.402733080709973
+    },
+    "act.download_actions": {
+      "total_ms": 27.779132593423128,
+      "calls": 72,
+      "ms_per_call": 0.3858212860197657
+    },
+    "update.normalizers": {
+      "total_ms": 9.60967200808227,
+      "calls": 3,
+      "ms_per_call": 3.2032240026940904
+    },
+    "update.pack_table": {
+      "total_ms": 8.007490076124668,
+      "calls": 3,
+      "ms_per_call": 2.669163358708223
+    },
+    "compute_returns": {
+      "total_ms": 7.961294148117304,
+      "calls": 3,
+      "ms_per_call": 2.653764716039101
+    }
+  },
+  "backend": "tt",
+  "num_envs": 4096,
+  "hidden": [
+    512,
+    256,
+    128
+  ],
+  "num_steps": 24,
+  "trace": true,
+  "profile": true,
+  "mini_batches": 4,
+  "fidelity": "HiFi4",
+  "mesh": "1x1",
+  "chips": 1,
+  "host_ops": {
+    "calls": {
+      "H-6": 220,
+      "H-8": 216,
+      "H-5": 26,
+      "H-3": 245,
+      "H-1": 365,
+      "H-4": 125,
+      "H-2": 120
+    },
+    "bytes": {
+      "H-6": 91334144,
+      "H-8": 864,
+      "H-5": 848,
+      "H-3": 322437120,
+      "H-1": 385351680,
+      "H-4": 64880640,
+      "H-2": 62914560
+    }
+  }
+}
