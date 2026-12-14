@@ -122,12 +122,11 @@ class TTRNN:
         hp = self.hidden_p
         return a[:, k * hp : (k + 1) * hp]
 
-    def _cell(self, layer: int, x: Any, h: Any, c: Any, cache: bool) -> tuple:
-        """One step of one layer: (h', c' or None, cache dict)."""
+    def _cell_from_gi(self, layer: int, gi: Any, x: Any, h: Any, c: Any, cache: bool) -> tuple:
+        """One step of one layer given precomputed `gi = x @ w_ih + b_ih`: (h', c' or None, cache dict)."""
         ctx = self.ctx
         ttnn = ctx.ttnn
         cfg = ctx.compute_cfg
-        gi = ttnn.linear(x, self.w_ih[layer], bias=self.b_ih[layer], compute_kernel_config=cfg)
         gh = ttnn.linear(h, self.w_hh[layer], bias=self.b_hh[layer], compute_kernel_config=cfg)
         if not self.lstm:
             r = ttnn.sigmoid(ttnn.add(self._gate(gi, 0), self._gate(gh, 0)))
@@ -135,14 +134,20 @@ class TTRNN:
             ghn = self._gate(gh, 2)
             n = ttnn.tanh(ttnn.add(self._gate(gi, 2), ttnn.multiply(r, ghn)))
             h_new = ttnn.add(n, ttnn.multiply(z, ttnn.subtract(h, n)))  # (1 - z) n + z h
-            return h_new, None, ({"x": x, "h": h, "r": r, "z": z, "n": n, "ghn": ghn} if cache else None)
+            return h_new, None, ({"h": h, "r": r, "z": z, "n": n, "ghn": ghn} if cache else None)
         gates = ttnn.add(gi, gh)
         i, f, o = (ttnn.sigmoid(self._gate(gates, k)) for k in (0, 1, 3))
         g = ttnn.tanh(self._gate(gates, 2))
         c_new = ttnn.add(ttnn.multiply(f, c), ttnn.multiply(i, g))
         tc = ttnn.tanh(c_new)
         h_new = ttnn.multiply(o, tc)
-        return h_new, c_new, ({"x": x, "h": h, "c": c, "i": i, "f": f, "g": g, "o": o, "tc": tc} if cache else None)
+        return h_new, c_new, ({"h": h, "c": c, "i": i, "f": f, "g": g, "o": o, "tc": tc} if cache else None)
+
+    def _cell(self, layer: int, x: Any, h: Any, c: Any, cache: bool) -> tuple:
+        """One step of one layer: (h', c' or None, cache dict)."""
+        ttnn = self.ctx.ttnn
+        gi = ttnn.linear(x, self.w_ih[layer], bias=self.b_ih[layer], compute_kernel_config=self.ctx.compute_cfg)
+        return self._cell_from_gi(layer, gi, x, h, c, cache)
 
     def step(self, x: Any, state: list) -> tuple[Any, list]:
         """One time step through all layers (inference / rollout): returns (top layer's h', the new state, the same layout as `state`)."""
@@ -159,41 +164,53 @@ class TTRNN:
     # -- a whole sequence (the update) ---------------------------------------------------------------------------------------
     def forward_sequence(self, xs: list, state0: list, keeps: list) -> tuple[list, list]:
         """The outputs of the top layer for the T steps `xs` (each [E, in_p]) from the initial state `state0`; after step t the state is multiplied by `keeps[t]` ([E, 1]: 1 - done, so the state is
-        zero after a done) before it is fed to step t + 1. Returns (outputs [T] of [E, H_p], cache for `backward_sequence`)."""
+        zero after a done) before it is fed to step t + 1. Hoists `x @ w_ih + b_ih` out of the time loop (one batched matmul per layer). Returns (outputs [T] of [E, H_p], cache for `backward_sequence`)."""
         ttnn = self.ctx.ttnn
+        cfg = self.ctx.compute_cfg
         n = 2 if self.lstm else 1
-        state, outs, caches = list(state0), [], []
-        for t, x in enumerate(xs):
-            new, inp, step_cache = [], x, []
-            for layer in range(self.num_layers):
-                h = state[layer * n]
-                c = state[layer * n + 1] if self.lstm else None
-                h_new, c_new, cache = self._cell(layer, inp, h, c, cache=True)
-                step_cache.append(cache)
-                new += [h_new, c_new] if self.lstm else [h_new]
-                inp = h_new
-            outs.append(inp)
-            caches.append(step_cache)
-            state = [ttnn.multiply(s, keeps[t]) for s in new] if keeps[t] is not None else new
-        return outs, caches
+        T = len(xs)
+        E = xs[0].shape[0]
+        layer_in = xs
+        layer_caches: list = []
+        for layer in range(self.num_layers):
+            x_all = layer_in[0] if T == 1 else ttnn.concat(layer_in, dim=0)
+            gi_all = ttnn.linear(x_all, self.w_ih[layer], bias=self.b_ih[layer], compute_kernel_config=cfg)
+            h = state0[layer * n]
+            c = state0[layer * n + 1] if self.lstm else None
+            outs_l, step_caches = [], []
+            for t in range(T):
+                gi = gi_all if T == 1 else gi_all[t * E : (t + 1) * E, :]
+                h_new, c_new, cache = self._cell_from_gi(layer, gi, layer_in[t], h, c, cache=True)
+                outs_l.append(h_new)
+                step_caches.append(cache)
+                if t + 1 < T:
+                    keep = keeps[t]
+                    h = h_new if keep is None else ttnn.multiply(h_new, keep)
+                    if self.lstm:
+                        c = c_new if keep is None else ttnn.multiply(c_new, keep)
+            layer_caches.append((x_all, step_caches))
+            layer_in = outs_l
+        return layer_in, layer_caches
 
     def backward_sequence(self, caches: list, d_outs: list, keeps: list) -> tuple[list, list]:
-        """BPTT: `d_outs[t]` = d loss / d (top layer's output at step t) ([E, H_p]); returns (parameter gradients in `parameters()` order, d loss / d inputs [T] of [E, in_p])."""
+        """BPTT: `d_outs[t]` = d loss / d (top layer's output at step t) ([E, H_p]); hoists `dgi @ w_ih^T` out of the time loop (one batched matmul per layer).
+        Returns (parameter gradients in `parameters()` order, d loss / d inputs [T] of [E, in_p])."""
         ctx = self.ctx
         ttnn = ctx.ttnn
         cfg = ctx.compute_cfg
-        T, L, n = len(caches), self.num_layers, 2 if self.lstm else 1
-        hp = self.hidden_p
-        dgi_all = [[None] * T for _ in range(L)]
-        dgh_all = [[None] * T for _ in range(L)]
-        d_inputs: list = [None] * T
-        dh_next = [None] * L  # d loss / d h_in of step t + 1 (already multiplied by the keep mask of step t)
-        dc_next = [None] * L
-        for t in reversed(range(T)):
-            d_above = d_outs[t]
-            for layer in reversed(range(L)):
-                cache = caches[t][layer]
-                dh = d_above if dh_next[layer] is None else ttnn.add(d_above, dh_next[layer])
+        L = self.num_layers
+        T = len(d_outs)
+        E = d_outs[0].shape[0]
+        grads_per_layer: list = [None] * L
+        d_above_steps = d_outs
+        for layer in reversed(range(L)):
+            x_all, step_caches = caches[layer]
+            dgi_steps: list = [None] * T
+            dgh_steps: list = [None] * T
+            dh_next = dc_next = None
+            for t in reversed(range(T)):
+                cache = step_caches[t]
+                dh = d_above_steps[t] if dh_next is None else ttnn.add(d_above_steps[t], dh_next)
                 if not self.lstm:
                     r, z, nn_, h, ghn = cache["r"], cache["z"], cache["n"], cache["h"], cache["ghn"]
                     dz = ttnn.multiply(dh, ttnn.subtract(h, nn_))
@@ -208,8 +225,8 @@ class TTRNN:
                 else:
                     i, f, g, o, tc, c = cache["i"], cache["f"], cache["g"], cache["o"], cache["tc"], cache["c"]
                     dc = ttnn.multiply(ttnn.multiply(dh, o), ttnn.subtract(1.0, ttnn.square(tc)))
-                    if dc_next[layer] is not None:
-                        dc = ttnn.add(dc, dc_next[layer])
+                    if dc_next is not None:
+                        dc = ttnn.add(dc, dc_next)
                     do_pre = ttnn.multiply(ttnn.multiply(dh, tc), ttnn.multiply(o, ttnn.subtract(1.0, o)))
                     di_pre = ttnn.multiply(ttnn.multiply(dc, g), ttnn.multiply(i, ttnn.subtract(1.0, i)))
                     df_pre = ttnn.multiply(ttnn.multiply(dc, c), ttnn.multiply(f, ttnn.subtract(1.0, f)))
@@ -217,24 +234,22 @@ class TTRNN:
                     dgi = dgh = ttnn.concat([di_pre, df_pre, dg_pre, do_pre], dim=1)
                     dh_prev = ttnn.matmul(dgh, self.w_hh[layer], transpose_b=True, compute_kernel_config=cfg)
                     dc_prev = ttnn.multiply(dc, f)
-                dgi_all[layer][t], dgh_all[layer][t] = dgi, dgh
-                d_above = ttnn.matmul(dgi, self.w_ih[layer], transpose_b=True, compute_kernel_config=cfg)  # d loss / d (this layer's input) = the layer below's d output
+                dgi_steps[t], dgh_steps[t] = dgi, dgh
                 if t > 0:  # the state that step t consumed is step t - 1's output times its keep mask
                     keep = keeps[t - 1]
-                    dh_next[layer] = dh_prev if keep is None else ttnn.multiply(dh_prev, keep)
+                    dh_next = dh_prev if keep is None else ttnn.multiply(dh_prev, keep)
                     if self.lstm:
-                        dc_next[layer] = dc_prev if keep is None else ttnn.multiply(dc_prev, keep)
-            d_inputs[t] = d_above
-        grads = []
-        for layer in range(L):
-            cat = lambda key: ttnn.concat([caches[t][layer][key] for t in range(T)], dim=0)
-            x_all, h_all = cat("x"), cat("h")
-            gi_all = ttnn.concat(dgi_all[layer], dim=0)
-            gh_all = gi_all if self.lstm else ttnn.concat(dgh_all[layer], dim=0)
-            grads += [
+                        dc_next = dc_prev if keep is None else ttnn.multiply(dc_prev, keep)
+            gi_all = dgi_steps[0] if T == 1 else ttnn.concat(dgi_steps, dim=0)
+            gh_all = gi_all if self.lstm else (dgh_steps[0] if T == 1 else ttnn.concat(dgh_steps, dim=0))
+            h_all = step_caches[0]["h"] if T == 1 else ttnn.concat([step_caches[t]["h"] for t in range(T)], dim=0)
+            grads_per_layer[layer] = [
                 ttnn.matmul(x_all, gi_all, transpose_a=True, compute_kernel_config=cfg),
                 ttnn.matmul(h_all, gh_all, transpose_a=True, compute_kernel_config=cfg),
                 ttnn.sum(gi_all, dim=0, keepdim=True, compute_kernel_config=cfg),
                 ttnn.sum(gh_all, dim=0, keepdim=True, compute_kernel_config=cfg),
             ]
-        return grads, d_inputs
+            d_below_all = ttnn.matmul(gi_all, self.w_ih[layer], transpose_b=True, compute_kernel_config=cfg)
+            d_above_steps = [d_below_all] if T == 1 else [d_below_all[t * E : (t + 1) * E, :] for t in range(T)]
+        grads = [t for g_l in grads_per_layer for t in g_l]
+        return grads, d_above_steps

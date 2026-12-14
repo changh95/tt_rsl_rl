@@ -14,7 +14,7 @@ from rsl_rl_tt.tt_common import TTContext
 
 
 class TTAdam:
-    """Adam with fp32 moments on the device. `step()` is functional: it returns the new parameter tensors for the caller to store."""
+    """Adam with fp32 moments on the device. Updates moments and parameters in place and returns `params`."""
 
     def __init__(self, ctx: TTContext, params: list, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8) -> None:
         self.ctx = ctx
@@ -22,8 +22,16 @@ class TTAdam:
         self.eps = eps
         self.t = 0  # host step counter (bookkeeping only)
         ttnn = ctx.ttnn
+        U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         self.m = [ttnn.zeros_like(p) for p in params]
         self.v = [ttnn.zeros_like(p) for p in params]
+        # prebuilt activation lists for fused in-place moment/denom updates (5 ops/param, zero ttnn.copy)
+        self._a_m = [U(UT.MUL_UNARY_SFPU, self.beta1)]
+        self._b_m = [U(UT.MUL_UNARY_SFPU, 1.0 - self.beta1)]
+        self._a_v = [U(UT.MUL_UNARY_SFPU, self.beta2)]
+        self._b_v = [U(UT.SQUARE), U(UT.MUL_UNARY_SFPU, 1.0 - self.beta2)]
+        self._a_sq = [U(UT.SQRT)]
+        self._act_eps = [U(UT.ADD_UNARY_SFPU, self.eps)]
         # the two bias-correction scalars are PERSISTENT device tensors written by `prepare_step()` before every (replayed) step
         self.inv_bc1 = ctx.upload_scalar(1.0, op="H-8")
         self.inv_sqrt_bc2 = ctx.upload_scalar(1.0, op="H-8")
@@ -43,27 +51,26 @@ class TTAdam:
         self.ctx.upload_scalar_into(self.inv_sqrt_bc2, 1.0 / (1.0 - self.beta2**self.t) ** 0.5, op="H-8")
 
     def step(self, params: list, grads: list, lr: Any) -> list:
-        """One Adam step for all parameters (`prepare_step()` must have run). `lr` is a [1, 1] device tensor. Returns the NEW parameter values;
-        the moments are updated in place."""
-        ctx = self.ctx
-        ttnn = ctx.ttnn
+        """One Adam step for all parameters (`prepare_step()` must have run). `lr` is a [1, 1] device tensor.
+        Updates `self.m`, `self.v` and `params` in place (5 fused ops per parameter, zero copies) and returns `params`."""
+        ttnn = self.ctx.ttnn
         neg_step_size = ttnn.neg(ttnn.multiply(lr, self.inv_bc1))  # -lr / bias_correction1
-        new_params = []
+        a_m, b_m, a_v, b_v, a_sq, act_eps = self._a_m, self._b_m, self._a_v, self._b_v, self._a_sq, self._act_eps
+        bc2 = self.inv_sqrt_bc2
         for k, (p, g) in enumerate(zip(params, grads)):
-            m = ttnn.add(self.m[k], ttnn.multiply(ttnn.subtract(g, self.m[k]), 1.0 - self.beta1))  # exp_avg.lerp_(grad, 1 - beta1)
-            v = ttnn.add(ttnn.multiply(self.v[k], self.beta2), ttnn.multiply(ttnn.square(g), 1.0 - self.beta2))  # exp_avg_sq.mul_(beta2).addcmul_(g, g, 1 - beta2)
-            denom = ttnn.add(ttnn.multiply(ttnn.sqrt(v), self.inv_sqrt_bc2), self.eps)  # sqrt(v) / sqrt(bc2) + eps
-            new_params.append(ttnn.add(p, ttnn.multiply(ttnn.divide(m, denom), neg_step_size)))  # p.addcdiv_(m, denom, value=-step_size)
-            self.m[k] = ctx.put(self.m[k], m)
-            self.v[k] = ctx.put(self.v[k], v)
-        return new_params
+            ttnn.add(self.m[k], g, input_tensor_a_activations=a_m, input_tensor_b_activations=b_m, output_tensor=self.m[k])
+            ttnn.add(self.v[k], g, input_tensor_a_activations=a_v, input_tensor_b_activations=b_v, output_tensor=self.v[k])
+            denom = ttnn.multiply(self.v[k], bc2, input_tensor_a_activations=a_sq, activations=act_eps)
+            ratio = ttnn.divide(self.m[k], denom)
+            ttnn.addcmul(p, ratio, neg_step_size, value=1.0, output_tensor=p)
+        return params
 
 
 def clip_grad_norm(ctx: TTContext, grads: list, max_norm: float) -> tuple[list, Any]:
     """`torch.nn.utils.clip_grad_norm_` on a list of device gradients: returns (clipped grads, total norm [1, 1] device tensor).
 
-    total = sqrt(sum_k ||g_k||^2); coef = min(max_norm / (total + 1e-6), 1); g_k *= coef. (One call per model: actor and critic are clipped
-    separately, exactly like upstream; DECISIONS C-1.)"""
+    total = sqrt(sum_k ||g_k||^2); coef = min(max_norm / (total + 1e-6), 1); g_k *= coef (in place). (One call per model: actor and critic
+    are clipped separately, exactly like upstream; DECISIONS C-1.)"""
     ttnn = ctx.ttnn
     cfg = ctx.compute_cfg
     total_sq = None
@@ -72,7 +79,9 @@ def clip_grad_norm(ctx: TTContext, grads: list, max_norm: float) -> tuple[list, 
         total_sq = sq if total_sq is None else ttnn.add(total_sq, sq)
     total = ttnn.sqrt(total_sq)
     coef = ttnn.minimum(ttnn.multiply(ttnn.reciprocal(ttnn.add(total, 1e-6)), max_norm), 1.0)
-    return [ttnn.multiply(g, coef) for g in grads], total
+    for g in grads:
+        ttnn.multiply(g, coef, output_tensor=g)
+    return grads, total
 
 
 class TTAdaptiveLR:

@@ -49,6 +49,30 @@ Section profile (`--profile`, `[512, 256, 128]`, ms per iteration):
 
 Faster host CPU / PCIe cuts `act` and `process` by ~30-55 % at 4096 envs compared to Galaxy, while the 11x10 compute grid makes the update ~14 % slower than Galaxy's 12x10 grid.
 
+### Quick-win optimizations on Desktop p150a (fp32 parity & trace bit-identity preserved)
+
+Seven fp32-exact optimizations (`tt/perf-quickwins`, raw data: `docs/porting/measurements/desktop_p150a_opt_*.json`):
+1. `LazyPolicyProxy` for `get_policy()` (`OnPolicyRunner.learn()`'s per-iteration `.output_std` read no longer triggers H-6 weight downloads of actor + critic; `sync_to_torch(actor_only=True)` never downloads critic); chip-0-only `download(batch_sharded=False)` via `ttnn.get_device_tensors`.
+2. 1-op fused activation backward in `TTMLP.backward` (`multiply(g, a, input_tensor_b_activations=...)`: ELU `[ADD_UNARY_SFPU(1), RELU_MAX(1)]`, tanh `[SQUARE, NEG, ADD_UNARY_SFPU(1)]`, ReLU `[GTZ]`), dropping pre-activation `z` from the forward cache (2.5x faster ELU backward + 50 % less activation DRAM).
+3. Fused in-place `TTAdam.step` (5 fused ops/param using `input_tensor_{a,b}_activations` + `addcmul` + `output_tensor=`, zero `ttnn.copy`; 3.7x faster Adam on 17 params: 10.1 -> 2.7 ms) and in-place `clip_grad_norm`.
+4. Pre-sliced persistent mini-batches populated once per `update()` before the epoch loop (tile-aligned scalar block sliced first), eliminating 5x redundant slicing across epochs.
+5. `PPOLosses` / `TTGaussianDistribution` / `TTEmpiricalNormalization` micro-fusions: precomputed `neg_half_inv_var` + `neg_log_prob_const_sum`, `diff_sq` reuse, scalar `kl_const` for state-independent Gaussian, skipping `kl_mean` when `not adaptive`, precomputed `inv_std_eps`.
+6. Traced `act` single upload when critic obs starts with actor obs groups (device ROW_MAJOR slice + pad), ROW_MAJOR sliced action D2H inside the trace, reusable non-inference host staging buffers.
+7. `TTRNN`: hoisted `x @ W_ih + b_ih` and `dgi @ W_ih^T` out of the `for t in range(T)` loop into one batched matmul per layer.
+
+| num_envs | hidden | before (p150a) ms | after (p150a) ms | speedup | update before -> after | act before -> after | env-steps/s after |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4096 | [512, 256, 128] | 440 | **353** | **1.25x** (-19.8 %) | 380 -> **291** | 46 -> **45** | **279 k** |
+| 4096 | [1024, 1024, 512] | 876 | **706** | **1.24x** (-19.4 %) | 789 -> **622** | 72 -> **69** | **139 k** |
+| 16384 | [512, 256, 128] | 1552 | **1222** | **1.27x** (-21.3 %) | 1358 -> **1062** | 158 -> **136** | **322 k** |
+| 16384 | [1024, 1024, 512] | 3805 | **3199** | **1.19x** (-15.9 %) | 3492 -> **2917** | 273 -> **245** | **123 k** |
+| 65536 | [512, 256, 128] | 6021 | **4819** | **1.25x** (-20.0 %) | 5216 -> **4090** | 732 -> **645** | **326 k** |
+| 65536 | [1024, 1024, 512] | 15752 | **13463** | **1.17x** (-14.5 %) | 13751 -> **11537** | 1920 -> **1852** | **117 k** |
+
+Section profile (`--profile`, `[512, 256, 128]`, ms per iteration):
+* 4096 envs (total 367 ms vs 465): update replay 270.2 (20x 13.51 vs 18.15), act compute 20.0, shuffle+split 15.0, process 13.8, act upload 10.0 (vs 15.9), act download 6.2 (vs 9.3), normalizers 3.8, pack_table 2.7, compute_returns 2.6.
+* 65536 envs (total 4882 ms vs 6106): update replay 3775.0 (20x 188.75 vs 248.18), act compute 360.9, shuffle+split 238.2, act upload 156.4 (vs 203.9), process 107.5, act download 59.7 (vs 108.7), pack_table 39.5, compute_returns 34.9, normalizers 26.7.
+
 ## 3. What the trace buys
 
 Eager TT (same code, `trace` off) vs traced, 4096 envs: [512, 256, 128]: 833 -> 447 ms (**1.87x**; update 715 -> 332, act 91 -> 79); [1024, 1024, 512]: 901 -> 913 ms (**1.0x**).

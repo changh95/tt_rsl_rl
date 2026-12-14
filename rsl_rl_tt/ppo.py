@@ -33,7 +33,7 @@ from rsl_rl_tt.rnd import TTRND
 from rsl_rl_tt.symmetry import TTSymmetry
 from rsl_rl_tt.traced import CAPTURED_TRACES as _CAPTURED_TRACES, TraceMixin
 from rsl_rl_tt.storage import TTRolloutStorage
-from rsl_rl_tt.tt_common import SectionTimer, TTContext, pack_step_scalars, pad_matrix, pad_vector, unit_row
+from rsl_rl_tt.tt_common import LazyPolicyProxy, SectionTimer, TTContext, pack_step_scalars, pad_matrix, pad_vector, unit_row
 
 
 class TTPPO(TraceMixin, PPO):
@@ -98,6 +98,8 @@ class TTPPO(TraceMixin, PPO):
             for model in (self.tt_actor, self.tt_critic):
                 model.allocate_state(storage.num_envs)  # persistent hidden states (T-15: before any capture)
         share = self.tt_actor.obs_groups == self.tt_critic.obs_groups
+        # when critic obs starts with the actor's obs groups in order, traced act uploads critic obs ONCE and slices actor obs on device (exact, ~35% less H2D)
+        self._critic_has_actor_prefix = (not share) and (self.tt_critic.obs_groups[: len(self.tt_actor.obs_groups)] == self.tt_actor.obs_groups)
         self.sym_tt: TTSymmetry | None = None  # symmetry augmentation / mirror loss (the mirror is `self.symmetry`, built by upstream's PPO.__init__ from symmetry_cfg)
         extra_cols: list = []
         if self.symmetry is not None:
@@ -127,9 +129,12 @@ class TTPPO(TraceMixin, PPO):
         self._pending: dict | None = None
         self._traces: dict = {}  # name -> trace id (act, update.step.<i>)
         self._buf: dict = {}  # persistent device buffers that traces read and write (inputs, outputs, accumulators)
+        self._mb: list[dict] = []  # pre-sliced persistent mini-batch dicts (populated once per update, reused across all epochs)
+        self._noise_host: torch.Tensor | None = None
+        self._proc_host: torch.Tensor | None = None
         # PERSISTENT-STATE RULE of the traced path (TTNN_ISSUES T-15): a trace's intermediates are freed when its capture ends, so anything that keeps a
         # value across replays must be allocated BEFORE the first capture. Here: Adam moments, loss accumulators, the rollout storage slots (and the
-        # constants of storage / losses / distribution created above). Buffers that are rewritten before every use (update.table, act inputs) are exempt.
+        # constants of storage / losses / distribution created above). Buffers that are rewritten before every use (mini-batch slices, act inputs) are exempt.
         self.adam: TTAdam | None = TTAdam(self.ctx, self._params())
         for name in self._loss_names():
             self._acc("update.acc." + name)
@@ -147,7 +152,8 @@ class TTPPO(TraceMixin, PPO):
         if self.trace_enabled:
             self.storage.preallocate()
         self.timer = SectionTimer(self.ctx, enabled=False)  # `alg.timer.enabled = True` profiles the sections below (adds device syncs)
-        self._weights_stale = False  # True while the device holds newer parameters than the torch mirrors
+        self._actor_stale = False  # True while the device holds newer actor parameters than the torch mirror
+        self._critic_stale = False  # the same for the critic
         self._optimizer_stale = False  # the same for the Adam moments
         self._refresh_std_mirror()
 
@@ -180,14 +186,16 @@ class TTPPO(TraceMixin, PPO):
         self._std_host = std.contiguous()
         self._raw_actor.distribution._distribution = Normal(torch.zeros(1, std.numel()), std)
 
-    def sync_to_torch(self, optimizer: bool = False) -> None:
+    def sync_to_torch(self, optimizer: bool = False, actor_only: bool = False) -> None:
         """Device parameters and statistics -> the upstream torch models (H-6); with `optimizer=True` also the Adam moments -> the torch optimizer.
 
-        `get_policy()` (export, inference, the runner's per-iteration logging) needs only the models; `save()` needs the optimizer state as well."""
-        if self._weights_stale:
+        `get_policy()` needs only the actor (and skips sync completely for `.output_std`); `save()` needs actor, critic, optimizer and RND."""
+        if self._actor_stale:
             self.tt_actor.sync_to_torch()
+            self._actor_stale = False
+        if not actor_only and self._critic_stale:
             self.tt_critic.sync_to_torch()
-            self._weights_stale = False
+            self._critic_stale = False
         if optimizer and self._optimizer_stale:
             self._optimizer_state_to_torch()
             self._optimizer_stale = False
@@ -204,7 +212,7 @@ class TTPPO(TraceMixin, PPO):
         if self.rnd_tt is not None:
             self.rnd_tt.sync_from_torch()
         self._refresh_std_mirror()
-        self._weights_stale = self._optimizer_stale = False
+        self._actor_stale = self._critic_stale = self._optimizer_stale = False
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
         """Upstream's `PPO.load` on the torch mirrors/optimizer, then the device copies are rebuilt from them (also the Adam moments and the LR).
@@ -286,8 +294,7 @@ class TTPPO(TraceMixin, PPO):
             self.optimizer.state[p] = {"step": torch.tensor(float(self.adam.t)), "exp_avg": host[0].clone(), "exp_avg_sq": host[1].clone()}
 
     def get_policy(self):
-        self.sync_to_torch()
-        return super().get_policy()
+        return LazyPolicyProxy(lambda: self.sync_to_torch(actor_only=True), self._raw_actor)
 
     def save(self) -> dict:
         self.sync_to_torch(optimizer=True)
@@ -313,14 +320,22 @@ class TTPPO(TraceMixin, PPO):
 
         persist=False (eager): TILE inputs, fresh output tensors. persist=True (the traced step): the inputs are ROW_MAJOR persistent tensors (a cheap host
         upload, `TTContext.upload_rm_into`) that are tilized here on the device, and the results - including the tilized observations that the storage
-        keeps - are written in place into persistent buffers."""
+        keeps and the sliced ROW_MAJOR actions for cheap D2H - are written in place into persistent buffers."""
         ctx = self.ctx
         ttnn = ctx.ttnn
         actor, critic = self.tt_actor, self.tt_critic
         share = self.storage.share_obs
         if persist:
-            actor_in = ttnn.to_layout(actor_in, ttnn.TILE_LAYOUT)
-            critic_in = actor_in if share else ttnn.to_layout(critic_in, ttnn.TILE_LAYOUT)
+            if self._critic_has_actor_prefix:
+                critic_rm = critic_in
+                critic_in = ttnn.to_layout(critic_rm, ttnn.TILE_LAYOUT)
+                actor_rm = critic_rm[:, : actor.obs_dim]
+                if actor.obs_dim_p != actor.obs_dim:
+                    actor_rm = ttnn.pad(actor_rm, [(0, 0), (0, actor.obs_dim_p - actor.obs_dim)], 0.0)
+                actor_in = ttnn.to_layout(actor_rm, ttnn.TILE_LAYOUT)
+            else:
+                actor_in = ttnn.to_layout(actor_in, ttnn.TILE_LAYOUT)
+                critic_in = actor_in if share else ttnn.to_layout(critic_in, ttnn.TILE_LAYOUT)
             noise = ttnn.to_layout(noise, ttnn.TILE_LAYOUT)
         mean, dist = actor.policy_forward(actor_in)  # dist: the distribution itself, or the per-row state of a heteroscedastic one
         action = dist.sample(mean, noise)
@@ -330,6 +345,7 @@ class TTPPO(TraceMixin, PPO):
         if self.hetero:
             out["std"] = dist.std
         if persist:
+            out["action_rm"] = ttnn.to_layout(action, ttnn.ROW_MAJOR_LAYOUT)[:, : actor.output_dim]
             out["actor_obs"] = actor_in
             if not share:
                 out["critic_obs"] = critic_in
@@ -349,22 +365,27 @@ class TTPPO(TraceMixin, PPO):
         assert not traced or self.storage.persistent, "a traced act step needs the persistent (preallocated) rollout storage"
         # parity mode (BRIEF 3.5): the noise is drawn on the host from the global generator, the stream upstream's Normal.sample() uses
         # (randn of shape [rows, A]); padded action columns get zero noise.
-        noise_host = pad_matrix(torch.randn(rows, actor.output_dim), rows, dist.dim_p)
+        self._noise_host = pad_matrix(torch.randn(rows, actor.output_dim), rows, dist.dim_p, out=self._noise_host)
         with self.timer.section("act.upload_obs"):
             if traced:  # persistent ROW_MAJOR input buffers, written in place (copy_host_to_device_tensor); the trace tilizes them
-                actor_in = actor.obs_to_device_rm(obs, into=self._buf.get("act.actor_in"))
-                self._buf["act.actor_in"] = actor_in
-                if share:
-                    critic_in = actor_in
-                else:
+                if self._critic_has_actor_prefix:
+                    actor_in = None
                     critic_in = critic.obs_to_device_rm(obs, into=self._buf.get("act.critic_in"))
                     self._buf["act.critic_in"] = critic_in
-                noise = ctx.upload_rm_into(self._buf.get("act.noise"), noise_host, op="H-4", batch_sharded=True)
+                else:
+                    actor_in = actor.obs_to_device_rm(obs, into=self._buf.get("act.actor_in"))
+                    self._buf["act.actor_in"] = actor_in
+                    if share:
+                        critic_in = actor_in
+                    else:
+                        critic_in = critic.obs_to_device_rm(obs, into=self._buf.get("act.critic_in"))
+                        self._buf["act.critic_in"] = critic_in
+                noise = ctx.upload_rm_into(self._buf.get("act.noise"), self._noise_host, op="H-4", batch_sharded=True)
                 self._buf["act.noise"] = noise
             else:
                 actor_in = actor.obs_to_device(obs)
                 critic_in = actor_in if share else critic.obs_to_device(obs)
-                noise = ctx.upload(noise_host, op="H-4", batch_sharded=True)
+                noise = ctx.upload(self._noise_host, op="H-4", batch_sharded=True)
         if self.recurrent and self.storage.step == 0:  # the hidden state at the start of the rollout (carried over from the previous one): the start of every mini-batch's first trajectory
             for m in (actor, critic):
                 if m.recurrent:
@@ -372,7 +393,7 @@ class TTPPO(TraceMixin, PPO):
         with self.timer.section("act.compute"):
             if traced and "act" in self._traces:
                 self._replay("act")
-                out = {k: self._buf["act." + k] for k in ("action", "mean", "logp", "value", "actor_obs") + (("std",) if self.hetero else ()) + (() if share else ("critic_obs",))}
+                out = {k: self._buf["act." + k] for k in ("action", "action_rm", "mean", "logp", "value", "actor_obs") + (("std",) if self.hetero else ()) + (() if share else ("critic_obs",))}
             else:
                 saved = [m.snapshot_state() for m in (actor, critic)] if self.recurrent and traced else None  # (the warm-up passes below advance the recurrent state: it is put back in between)
                 out = self._act_graph(actor_in, critic_in, noise, persist=traced)
@@ -396,6 +417,8 @@ class TTPPO(TraceMixin, PPO):
             with self.timer.section("act.rnd_obs"):
                 self._pending["rnd_obs"] = self.rnd_tt.stage_act_obs(obs, persistent=self.storage.persistent)
         with self.timer.section("act.download_actions"):
+            if traced:
+                return ctx.download(out["action_rm"], op="H-2").contiguous()  # the one per-step sync point (H-2; sliced ROW_MAJOR on device)
             return ctx.download(out["action"], op="H-2")[:, : actor.output_dim].contiguous()  # the one per-step sync point (H-2)
 
     def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
@@ -410,7 +433,8 @@ class TTPPO(TraceMixin, PPO):
                 with self.timer.section("process_env_step.rnd"):
                     intrinsic = self._rnd_reward(obs)
                     self.intrinsic_rewards = self.ctx.download(intrinsic, op="H-9")[:, 0].contiguous()  # for the runner's logging only (H-9)
-            packed = self.ctx.upload(pack_step_scalars(rewards, dones, extras.get("time_outs")), op="H-1", batch_sharded=True)
+            self._proc_host = pack_step_scalars(rewards, dones, extras.get("time_outs"), out=self._proc_host)
+            packed = self.ctx.upload(self._proc_host, op="H-1", batch_sharded=True)
             reward, done, time_out = packed[:, 0:1], packed[:, 1:2], packed[:, 2:3]
             if self.rnd_tt is not None:
                 reward = ttnn.add(reward, intrinsic)
@@ -501,16 +525,17 @@ class TTPPO(TraceMixin, PPO):
     def _minibatch_step(self, i: int, rows: int) -> None:
         """One mini-batch optimisation step on the persistent state: forward, KL / learning rate, losses, backward, per-model clipping, Adam.
 
-        Reads rows i*rows..(i+1)*rows of the persistent shuffled table, writes parameters, Adam moments, the learning rate and the loss accumulators IN
-        PLACE: the same function is executed eagerly and recorded as a trace. `adam.prepare_step()` (host side) must have run."""
+        Reads pre-sliced persistent tensors `self._mb[i]` (populated once per `update()` before the epoch loop), writes parameters, Adam moments,
+        the learning rate and the loss accumulators IN PLACE: the same function is executed eagerly and recorded as a trace. `adam.prepare_step()`
+        (host side) must have run."""
         ctx = self.ctx
         ttnn = ctx.ttnn
         st, actor, critic = self.storage, self.tt_actor, self.tt_critic
         sym = self.sym_tt
         K = sym.num_aug if sym is not None and sym.use_da else 1  # data augmentation: every mini-batch is its rows followed by K - 1 mirrored copies
         with self.timer.section("update.minibatch.slice"):
-            batch = st.split(self._buf["update.table"][i * rows : (i + 1) * rows, :])
-            adv = st.normalize(batch["advantages"], rows) if self.normalize_advantage_per_mini_batch and rows > 1 else batch["advantages"]  # (upstream normalises BEFORE augmenting)
+            batch = self._mb[i]
+            adv = batch["advantages"]
             if K > 1:
                 cat = lambda first, prefix: ttnn.concat([first] + [batch[f"{prefix}_{k}"] for k in range(1, K)], dim=0)
                 rep = lambda t: ttnn.concat([t] * K, dim=0)
@@ -544,12 +569,15 @@ class TTPPO(TraceMixin, PPO):
                 value_out, cache_c = critic.forward_train(critic_obs)
             entropy = dist.entropy_dev
         with self.timer.section("update.minibatch.kl_lr"):
-            if self.hetero:  # the rollout's std of every sample
-                old_var, old_log_std = ttnn.square(batch["old_std"]), ttnn.log(batch["old_std"])
+            if self.lr_sched.adaptive:
+                if self.hetero:  # the rollout's std of every sample
+                    old_var, old_log_std = ttnn.square(batch["old_std"]), ttnn.log(batch["old_std"])
+                else:
+                    old_var, old_log_std = self._buf["update.old_var"], self._buf["update.old_log_std"]
+                kl = self.losses.kl_mean(dist, batch["old_mean"], old_var, old_log_std, mean[0:rows, :] if K > 1 else mean)  # the KL of the original rows only
+                lr = self.lr_sched.update(ctx.mean_over_chips(kl))  # the KL of the adaptive schedule is the mean over the chips; one global learning rate
             else:
-                old_var, old_log_std = self._buf["update.old_var"], self._buf["update.old_log_std"]
-            kl = self.losses.kl_mean(dist, batch["old_mean"], old_var, old_log_std, mean[0:rows, :] if K > 1 else mean)  # the KL of the original rows only
-            lr = self.lr_sched.update(ctx.mean_over_chips(kl))  # the KL of the adaptive schedule is the mean over the chips; one global learning rate
+                lr = self.lr_sched.lr
         with self.timer.section("update.minibatch.loss"):
             la = self.losses.actor(dist, mean, actions, old_logp, adv, n_rows)
             lc = self.losses.critic(value_out[:, 0:1], old_values, returns, n_rows)
@@ -638,7 +666,24 @@ class TTPPO(TraceMixin, PPO):
             else:
                 permutations = torch.cat([torch.randperm(n) for _ in range(ctx.n_chips)])
                 shuffled = st.shuffle(packed, ctx.upload_index(permutations, op="H-4"))
-            self._buf["update.table"] = ctx.put(self._buf.get("update.table"), shuffled)
+            # Slice shuffled table into per-minibatch persistent buffers ONCE per update (reused across all epochs: avoids 5x redundant slicing).
+            if len(self._mb) != mb:
+                self._mb = [{} for _ in range(mb)]
+            for i in range(mb):
+                parts = st.split_slice(shuffled, i * rows, (i + 1) * rows)
+                if self.normalize_advantage_per_mini_batch and rows > 1:
+                    parts["advantages"] = st.normalize(parts["advantages"], rows)
+                dst = self._mb[i]
+                alias_of = {}
+                if st.share_obs:
+                    alias_of["critic_obs"] = "actor_obs"
+                if st.rnd_source in ("actor", "critic"):
+                    alias_of["rnd_obs"] = "actor_obs" if (st.rnd_source == "actor" or st.share_obs) else "critic_obs"
+                for k, v in parts.items():
+                    if k not in alias_of:
+                        dst[k] = ctx.put(dst.get(k), v)
+                for k, src_k in alias_of.items():
+                    dst[k] = dst[src_k]
         for name in self._loss_names():
             acc = self._acc("update.acc." + name)
             ctx.put(acc, ttnn.multiply(acc, 0.0))
@@ -671,7 +716,7 @@ class TTPPO(TraceMixin, PPO):
         self.learning_rate = host(self.lr_sched.lr)
         for group in self.optimizer.param_groups:  # keep the (unused) torch optimizer's lr in line for logging / checkpoints
             group["lr"] = self.learning_rate
-        self._weights_stale = self._optimizer_stale = True
+        self._actor_stale = self._critic_stale = self._optimizer_stale = True
         self._refresh_std_mirror(from_device=True)
         st.clear()
         self._updates += 1
