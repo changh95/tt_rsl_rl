@@ -20,9 +20,13 @@ the whole run in [`docs/porting/demo_g1/`](../../docs/porting/demo_g1/README.md)
 source .venv/bin/activate                         # needs gymnasium[mujoco] and imageio-ffmpeg (docs/porting/ENV.md)
 scripts/fetch_g1_model.sh                         # once: the G1 model of MuJoCo Menagerie, pinned to one commit (38 MB, git-ignored)
 
-# 1. train on all eight chips of the tray: 1500 iterations x 4096 robots x 24 steps = 147 M samples, 28 minutes
+# 1. train (auto-selects host's TT_MAX_MESH_SHAPE and CPU thread count; 4096 robots x 24 steps x 1500 iterations = 147 M samples)
+#    8 chips (Galaxy 2x4, 28 min):
 scripts/tt_run.sh --timeout 14400 --tag g1 -- python examples/g1_walk/train.py --mesh 2x4 --envs 4096 --iterations 1500
-#    (one chip: --chips 16 ... --mesh 1x1, 1.35 s per iteration instead of 1.10 s;  upstream PPO on the CPU, no device: --backend cpu, 3.9 s per iteration)
+#    1 chip (Desktop p150a 1x1, 37 min, 1.46 s/iter):
+scripts/tt_run.sh --chips 0 --timeout 14400 --tag g1 -- python examples/g1_walk/train.py --mesh 1x1 --envs 4096 --iterations 1500
+#    upstream PPO on the CPU (no device, 3.9 s/iter):
+python examples/g1_walk/train.py --backend cpu --envs 4096 --iterations 1500
 
 # 2. watch it: evaluation of checkpoints and the video / GIF of the three stages (no device needed)
 MUJOCO_GL=egl python examples/g1_walk/play.py \

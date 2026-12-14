@@ -1,47 +1,87 @@
 # tt_rsl_rl — rsl_rl training on Tenstorrent Blackhole (TTNN)
 
 This repository ports the **training side of [rsl_rl](https://github.com/leggedrobotics/rsl_rl)** (rollout policy
-inference + PPO update) to Tenstorrent Blackhole using TTNN, as a plugin package (`rsl_rl_tt/`) that is injected into the
-**unmodified** upstream `OnPolicyRunner` through its configuration. Environments (simulators) stay where they are.
+inference, rollout storage/GAE, and full PPO/Distillation updates) to Tenstorrent Blackhole using TTNN, as a plugin
+package (`rsl_rl_tt/`) injected into the **unmodified** upstream `OnPolicyRunner` / `DistillationRunner` through its
+configuration. Environments (simulators) stay where they are (CPU or GPU).
 
 - **Based on:** [leggedrobotics/rsl_rl](https://github.com/leggedrobotics/rsl_rl) (BSD-3-Clause; upstream `LICENSE` retained).
   Full upstream history is preserved; remote `upstream` points to the original repository.
-- **Baseline tag:** `v5.5.2` — everything under `rsl_rl/` is exactly this tag (checked by a test); the TT implementation
-  lives in `rsl_rl_tt/`. *(The tag is provisional until it is confirmed against the Isaac Lab version in use.)*
+- **Baseline tag:** `v5.5.2` — everything under `rsl_rl/` is byte-identical to this tag (enforced by a test); the TT
+  implementation lives in `rsl_rl_tt/`.
 - **Status / log:** [`docs/porting/PROGRESS.md`](docs/porting/PROGRESS.md) · work order:
   [`docs/porting/BRIEF.md`](docs/porting/BRIEF.md) · decisions: [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md)
-- **Docs:** [`docs/porting/`](docs/porting/) (environment, upstream map & semantics, tolerances, perf, TTNN issues)
+- **Docs:** [`docs/porting/`](docs/porting/) (`ENV.md`, `UPSTREAM_MAP.md`, `UPSTREAM_SEMANTICS.md`, `TOLERANCES.md`, `PERF.md`, `POST_V1.md`, `TTNN_ISSUES.md`, `ISAAC_RUNBOOK.md`)
+
+## Phase status
 
 | Phase | Scope | Status |
-|-------|-------|--------|
-| 0 | Environment, safety net, research, ADRs, device smoke + noise floors | done (tag `phase-0-done`) |
-| 1 | Reference + parity harness (host only) | done (tag `phase-1-done`) |
-| 2 | 1-chip (1x1 mesh) forward | done (tag `phase-2-done`) |
-| 3 | 1-chip backward, optimizer, PPO update | done (tag `phase-3-done`) |
-| 4 | 1-chip end-to-end training + checkpoint compatibility | done (tag `phase-4-done`) |
-| 5 | 1-chip performance (trace, pre-allocation) | done (tag `phase-5-done`): 7-19x faster than upstream CPU per iteration, [`PERF.md`](docs/porting/PERF.md) |
-| 6 | Tray multi-chip data parallel (8 chips) | done (tag `phase-6-done`): 1x2 and 2x4, 5.3x at 65536 envs on 8 chips, [`PERF.md`](docs/porting/PERF.md) 7b |
-| 7 | Isaac Lab integration | done on the TT host (tag `phase-7-done`): env bridge, scripts, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md); the Isaac Lab side is unverified (no GPU host) |
-| 8.1 | Post-v1: `HeteroscedasticGaussianDistribution` (state-dependent std) on the device | done (tag `phase-8-1-done`): 1 chip, 1x2, 2x4; order of the further items (RND, symmetry, distillation, RNN, CNN, SAC) in [`POST_V1.md`](docs/porting/POST_V1.md) |
-| 8.2 | Post-v1: Random Network Distillation (`rnd_cfg`: intrinsic reward, predictor / target on the device) | done (tag `phase-8-2-done`): 1 chip, 1x2, 2x4; +31 % per iteration |
-| 8.3 | Post-v1: symmetry (`symmetry_cfg`: data augmentation and mirror loss for affine mirror functions) | done (tag `phase-8-3-done`): 1 chip, 1x2, 2x4; +38 % per iteration with 2 copies |
-| 8.4 | Post-v1: distillation (`Distillation`: a student MLP imitates a teacher; behaviour cloning on the device) | done (tag `phase-8-4-done`): 1 chip, 1x2, 2x4; 1.7-2.4x faster than upstream CPU end to end |
-| 8.5 | Post-v1: `RNNModel` (GRU, LSTM) actor / critic in PPO, hand-written BPTT on the device | done (tag `phase-8-5-done`): 1 chip, 1x2, 2x4; 6-7x faster than upstream CPU at 4096 environments |
-| 0-b | Host move (Host A: Desktop RTX 5090 + Blackhole p150a, per-host guard config) | done on Host A (tag `phase-0b-done`): `ttnn 0.81.1` verified on KMD 2.12.0 / FW 19.15.0, Phase 2-5 suites green, p150a baseline in [`PERF.md`](docs/porting/PERF.md) 2b |
+|---|---|---|
+| 0 | Environment, safety net, research, ADRs, device smoke + noise floors | **done** (`phase-0-done`) |
+| 1 | Reference + parity harness (host only) | **done** (`phase-1-done`) |
+| 2 | 1-chip (1×1 mesh) forward (`MLPModel`, `EmpiricalNormalization`, `GaussianDistribution`) | **done** (`phase-2-done`) |
+| 3 | 1-chip hand-written backward, device Adam, PPO update, device RolloutStorage / GAE | **done** (`phase-3-done`) |
+| 4 | 1-chip end-to-end training curves + bidirectional checkpoint & JIT/ONNX compatibility | **done** (`phase-4-done`) |
+| 5 | 1-chip performance (Metal traces, pre-allocation, bf16-split gather) | **done** (`phase-5-done`): 7.3–19.0× vs upstream CPU, [`PERF.md`](docs/porting/PERF.md) |
+| 6 | Multi-chip synchronous data parallel (`1×2`, `2×4` mesh, fp32 gather+sum collectives) | **done** (`phase-6-done`): 5.3× on 8 chips at 65,536 envs (1.47M steps/s, 69–100× vs CPU) |
+| 7 | Isaac Lab integration (ZeroMQ + raw float32 bridge, scripts, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)) | **done on TT host** (`phase-7-done`); live RTX 5090 same-host Isaac Lab verification next |
+| 8.1 | Post-v1: `HeteroscedasticGaussianDistribution` (state-dependent std) on device | **done** (`phase-8-1-done`): 1 chip, `1×2`, `2×4` |
+| 8.2 | Post-v1: Random Network Distillation (`rnd_cfg`: intrinsic reward, predictor/target on device) | **done** (`phase-8-2-done`): 1 chip, `1×2`, `2×4` (+31% / iter) |
+| 8.3 | Post-v1: Symmetry (`symmetry_cfg`: data augmentation & mirror loss for affine mirrors) | **done** (`phase-8-3-done`): 1 chip, `1×2`, `2×4` (+38% / iter at K=2) |
+| 8.4 | Post-v1: Distillation (`TTDistillation`, unmodified `DistillationRunner`) | **done** (`phase-8-4-done`): 1 chip, `1×2`, `2×4` (1.7–2.4× vs CPU e2e) |
+| 8.5 | Post-v1: `RNNModel` (GRU, LSTM) with hand-written BPTT on device | **done** (`phase-8-5-done`): 1 chip, `1×2`, `2×4` (6.2–6.8× vs CPU at 4096 envs) |
+| 0-b | Per-host device isolation + Host A (Desktop RTX 5090 + Blackhole p150a) bring-up | **done on Host A** (`phase-0b-done`): `ttnn 0.81.1` verified on KMD 2.12 / FW 19.15; Host B (QuietBox2) pending |
+| Perf | Quick-win fp32 optimizations (fused activation bwd, 5-op in-place Adam, lazy policy proxy, pre-sliced mini-batches, RNN `W_ih` hoisting) | **done** (merged to `main`): **1.17–1.27×** speedup on p150a with zero tolerance changes |
+| 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): 329 device + 23 trace + 482 host tests green, `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
+| 8.7 | Post-v1: `SAC` | planned (upstream `rsl_rl` bump approved for Phase 8.7) |
 
-> This is a work in progress on shared hardware; it only ever touches one dedicated 8-chip tray (see `CLAUDE.md`).
+## Performance highlights (traced fp32 HiFi4, algorithm time per iteration, 24 steps × `num_envs`)
 
-**Examples:** [`examples/`](examples/README.md) — [`g1_walk/`](examples/g1_walk/README.md): train a Unitree G1 to walk (`train.py`, MuJoCo on the CPU, PPO on the tray) and replay / record it (`play.py`).
+All numbers preserve full fp32 parity (`docs/porting/TOLERANCES.md`) and traced == eager bit-identity. Full breakdowns and unfavorable small-batch regimes are in [`docs/porting/PERF.md`](docs/porting/PERF.md).
 
-## Demo: a Unitree G1 learns to walk on command, trained on all eight chips
+| `num_envs` | `hidden` | Upstream CPU (32T) | Galaxy 1-chip (pre-opt) | Galaxy 8-chip (`2×4`, pre-opt) | Desktop p150a 1-chip (baseline) | **Desktop p150a 1-chip (optimized)** | p150a opt speedup |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | `[512, 256, 128]` | 3,264 ms | 447 ms | 224 ms | 440 ms | **353 ms** (279k steps/s) | **1.25×** |
+| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 913 ms | 408 ms | 876 ms | **706 ms** (139k steps/s) | **1.24×** |
+| 16,384 | `[512, 256, 128]` | 19,986 ms | 1,469 ms | 409 ms | 1,552 ms | **1,222 ms** (322k steps/s) | **1.27×** |
+| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 3,743 ms | 757 ms | 3,805 ms | **3,199 ms** (123k steps/s) | **1.19×** |
+| 65,536 | `[512, 256, 128]` | 73,224 ms | 5,522 ms | **1,068 ms** (1.47M steps/s) | 6,021 ms | **4,819 ms** (326k steps/s) | **1.25×** |
+| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 12,530 ms | **2,376 ms** (100× vs CPU) | 15,752 ms | **13,463 ms** (117k steps/s) | **1.17×** |
+
+## Quickstart (per-host setup)
+
+1. **Create `.venv`** with the pinned stack documented in [`docs/porting/ENV.md`](docs/porting/ENV.md) (Python 3.10, `torch==2.11.0+cpu`, `numpy==1.26.4`, `ttnn==0.81.1`, venv-local `sfpi 7.89.0`, `pip install -e .`).
+2. **Configure allowed devices for your host** (git-ignored; never commit machine-specific BDFs):
+   ```bash
+   cp scripts/host_env.example.sh scripts/host_env.local.sh
+   # Edit scripts/host_env.local.sh with your host's allowed /dev/tenstorrent/N -> PCI BDF mappings
+   ```
+3. **Run tests** (all device jobs go exclusively through `scripts/tt_run.sh`, which enforces private `/dev/tenstorrent` namespace masking, exclusive `flock`, and timeouts):
+   ```bash
+   source .venv/bin/activate
+   pytest tests/tt -q                                                         # host-only suite (482 tests, no device)
+   scripts/tt_run.sh --chips 0 --timeout 180 -- python -m pytest -m tt tests/tt/test_smoke_device.py -q
+   scripts/run_phase8_final.sh                                                # full Phase 8 device verification chain
+   ```
+
+**Examples:** [`examples/`](examples/README.md) — [`g1_walk/`](examples/g1_walk/README.md): train a Unitree G1 to walk on 1 chip or multi-chip (`train.py`, MuJoCo on CPU, PPO on Blackhole) and replay / record it (`play.py`).
+
+## Demo: a Unitree G1 learns to walk on command — 1 chip (p150a) & 8 chips (Galaxy 2×4)
 
 [![untrained / iteration 101 / iteration 1500](docs/porting/demo_g1/g1.gif)](docs/porting/demo_g1/g1.mp4)
 
-Left to right: **initial** (untrained: falls after 1.6 s, again and again), **middle** (iteration 101: keeps its balance, does not move yet), **final** (iteration 1500: follows the commands 0.4 m/s, 0.8 m/s, turning) —
-the same commands for all three; under each robot its reward (return of the current episode, live), at the bottom the velocity tracking error, the critic's value loss and the reward terms (rewards and penalties, per second) against the training iteration, with the three iterations marked. **[Video (MP4, 20 s, real time)](docs/porting/demo_g1/g1.mp4)** · [slow-motion close-up of the gait](docs/porting/demo_g1/gait.mp4) · [**example to run yourself: `examples/g1_walk/`**](examples/g1_walk/README.md) ·
-[details, numbers and how to reproduce](docs/porting/demo_g1/README.md). The G1 model of MuJoCo Menagerie, 4096 robots simulated on the CPU, PPO on the whole 2x4 tray: 1500
-iterations (147 M samples, 28 min) take it from falling after 1.6 s to following velocity commands (0.4 / 0.8 m/s, turning) without a fall (0.39 / 0.78 m/s achieved). The training part of an iteration takes 0.27 s on eight
-chips against 3.05 s for upstream PPO on the CPU; the CPU simulation (76 % of the time) is the bottleneck now. Simulation only, one seed.
+Left to right: **initial** (untrained: falls after 1.6 s), **middle** (iteration 101: balances without moving), **final** (iteration 1500: follows 0.4 m/s, 0.8 m/s, and turning commands with 0 falls).
+**[8-chip video (MP4, 20 s)](docs/porting/demo_g1/g1.mp4)** · **[1-chip p150a video (MP4, 20 s)](docs/porting/demo_g1/g1_1chip_p150a.mp4)** · [slow-motion gait close-up](docs/porting/demo_g1/gait.mp4) · [**run it yourself: `examples/g1_walk/`**](examples/g1_walk/README.md) · [full details & reproduction](docs/porting/demo_g1/README.md).
+
+Both 1-chip and 8-chip runs use the **exact same global batch** (4,096 robots × 24 steps × 1,500 iterations = 147 M samples, unmodified `OnPolicyRunner` + `rsl_rl_tt.ppo:TTPPO`, MuJoCo on CPU):
+
+| Configuration | Iteration | CPU sim | PPO alg | Final return | 0.4 m/s cmd | 0.8 m/s cmd | (0.5 m/s, +0.4 rad/s) | Falls (256 × 12 s) |
+|---|---:|---:|---:|---:|---|---|---|---|
+| Upstream PPO (CPU 32T, Galaxy) | 3.93 s | 0.88 s | 3.05 s | — | — | — | — | — |
+| TT 8 chips (`2×4`, Galaxy, pre-opt) | 1.10 s | 0.84 s | 0.27 s | 83.0 | 0.39 m/s | 0.78 m/s | 0.51 m/s, 0.38 rad/s | **0** |
+| **TT 1 chip (`1×1`, Desktop p150a, opt)** | **1.46 s** | 1.05 s | **0.41 s** | **81.2** | **0.38 m/s** | **0.73 m/s** | **0.49 m/s, 0.38 rad/s** | **0** |
+
+![1-chip vs 8-chip G1 learning curves](docs/porting/demo_g1/curves_1chip_vs_8chip.png)
 
 ---
 
