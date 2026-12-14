@@ -67,11 +67,12 @@ class TTEmpiricalNormalization:
         ttnn = ctx.ttnn
         self._std = ctx.put(getattr(self, "_std", None), ttnn.sqrt(self._var))
         self._std_eps = ctx.put(getattr(self, "_std_eps", None), ttnn.add(self._std, self.eps, **_acc(ttnn)))  # (std + eps)
+        self._inv_std_eps = ctx.put(getattr(self, "_inv_std_eps", None), ttnn.reciprocal(self._std_eps))
 
     # -- compute ----------------------------------------------------------------------------------------------------------
     def forward(self, x: Any) -> Any:
         ttnn = self.ctx.ttnn
-        return ttnn.divide(ttnn.subtract(x, self._mean, **_acc(ttnn)), self._std_eps, **_acc(ttnn))
+        return ttnn.multiply(ttnn.subtract(x, self._mean, **_acc(ttnn)), self._inv_std_eps, **_acc(ttnn))
 
     def update(self, x: Any, rows: int) -> None:
         """Learn the statistics of the batch `x` ([rows, dim_p], batch-sharded); same recurrence as upstream `EmpiricalNormalization.update`.
@@ -198,7 +199,8 @@ class TTMLP:
         return x
 
     def forward_train(self, x: Any) -> tuple[Any, list]:
-        """Forward pass that keeps what the backward pass needs: per layer (input, pre-activation, activation output)."""
+        """Forward pass that keeps what the backward pass needs: per layer (input, activation output).
+        All supported activations (ELU alpha=1, ReLU, tanh, identity) differentiate from `a` alone, so pre-activation `z` is not retained."""
         ttnn = self.ctx.ttnn
         cache = []
         for layer, act in zip(self.layers, self.acts):
@@ -211,7 +213,7 @@ class TTMLP:
                 a = ttnn.tanh(z)
             else:
                 a = z
-            cache.append((x, z, a))
+            cache.append((x, a))
             x = a
         return x, cache
 
@@ -223,19 +225,20 @@ class TTMLP:
         ctx = self.ctx
         ttnn = ctx.ttnn
         cfg = ctx.compute_cfg
+        U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         grads: list = [None] * len(self.layers)
         g = grad_out
         for i in reversed(range(len(self.layers))):
-            x_in, z, a = cache[i]
+            x_in, a = cache[i]
             act = self.acts[i]
             if act == "elu":
-                # d elu(z)/dz = 1 for z > 0 and exp(z) otherwise = exp(min(z, 0)) (torch: also 1 at z == 0). `ttnn.elu_bw` takes 15.5 ms per call at 393216 x 512
-                # (Phase 5 op profile: 29 % of a whole update step, 5x its own forward); this two-op form takes ~1 ms.
-                g = ttnn.multiply(g, ttnn.exp(ttnn.minimum(z, 0.0)))
+                # For ELU(alpha=1): a >= -1 always so a + 1 >= 0, and d elu(z)/dz = min(a + 1, 1) = relu_max(a + 1, 1).
+                # Fused directly into the multiply (~2.5x faster than g * exp(min(z, 0)), identical fp32 error, no z cache).
+                g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.ADD_UNARY_SFPU, 1.0), U(UT.RELU_MAX, 1.0)])
             elif act == "tanh":
-                g = ttnn.multiply(g, ttnn.subtract(1.0, ttnn.square(a)))  # d tanh = 1 - tanh^2
+                g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.SQUARE), U(UT.NEG), U(UT.ADD_UNARY_SFPU, 1.0)])
             elif act == "relu":
-                g = ttnn.multiply(g, ttnn.gt(z, 0.0))  # torch: zero gradient at z == 0
+                g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.GTZ)])
             dw = ttnn.matmul(x_in, g, transpose_a=True, compute_kernel_config=cfg)
             db = ttnn.sum(g, dim=0, keepdim=True, compute_kernel_config=cfg)
             grads[i] = (dw, db)
@@ -292,14 +295,16 @@ class _GaussianOps:
     def log_prob(self, actions: Any, mean: Any) -> Any:
         """Sum over the real action dims of  -(a - mean)^2 / (2 var) - log std - 0.5 log(2 pi); returns [rows, 1]."""
         ttnn = self.ctx.ttnn
-        diff = ttnn.subtract(actions, mean, **_acc(ttnn))
-        term = ttnn.subtract(ttnn.neg(ttnn.divide(ttnn.square(diff), self.two_var, **_acc(ttnn))), self.log_prob_const, **_acc(ttnn))
-        return ttnn.sum(ttnn.multiply(term, self.mask), dim=-1, keepdim=True, compute_kernel_config=self.ctx.compute_cfg)
+        return self.log_prob_from_diff_sq(ttnn.square(ttnn.subtract(actions, mean, **_acc(ttnn))))
 
     def log_prob_from_diff(self, diff: Any) -> Any:
         """`log_prob` given diff = actions - mean (the backward pass needs diff as well)."""
+        return self.log_prob_from_diff_sq(self.ctx.ttnn.square(diff))
+
+    def log_prob_from_diff_sq(self, diff_sq: Any) -> Any:
+        """`log_prob` given diff_sq = (actions - mean)^2 (reused by std gradient)."""
         ttnn = self.ctx.ttnn
-        term = ttnn.subtract(ttnn.neg(ttnn.divide(ttnn.square(diff), self.two_var, **_acc(ttnn))), self.log_prob_const, **_acc(ttnn))
+        term = ttnn.subtract(ttnn.neg(ttnn.divide(diff_sq, self.two_var, **_acc(ttnn))), self.log_prob_const, **_acc(ttnn))
         return ttnn.sum(ttnn.multiply(term, self.mask), dim=-1, keepdim=True, compute_kernel_config=self.ctx.compute_cfg)
 
 
@@ -356,6 +361,9 @@ class TTGaussianDistribution(_GaussianOps):
         put("inv_std", ttnn.multiply(ttnn.reciprocal(self.std), self.mask))
         put("inv_var", ttnn.multiply(ttnn.reciprocal(self.var), self.mask))
         put("inv_std3", ttnn.multiply(self.inv_var, self.inv_std))
+        # precomputed terms for fast log_prob_from_diff_sq: sum_real(-0.5 * diff^2 / var) - sum_real(log std + 0.5 log(2 pi))
+        put("neg_half_inv_var", ttnn.multiply(self.inv_var, -0.5))
+        put("neg_log_prob_const_sum", ttnn.neg(ttnn.sum(ttnn.multiply(self.log_prob_const, self.mask), dim=-1, keepdim=True, compute_kernel_config=ctx.compute_cfg)))
         # d(param) = d(std) * dstd/dparam * [param inside the clamp range] (torch clamp backward is inclusive)
         if self.std_type == "scalar":
             lo, hi = self.std_range
@@ -365,6 +373,12 @@ class TTGaussianDistribution(_GaussianOps):
             lo, hi = self.log_std_range
             inside = ttnn.multiply(ttnn.ge(self.param, lo), ttnn.le(self.param, hi))
             put("param_gate", ttnn.multiply(ttnn.multiply(inside, self.std), self.mask))  # dstd/dlog_std = std
+
+    def log_prob_from_diff_sq(self, diff_sq: Any) -> Any:
+        """Fast log_prob for state-independent Gaussian: 3 ops instead of 6 on [rows, A_p]."""
+        ttnn = self.ctx.ttnn
+        quad = ttnn.sum(ttnn.multiply(diff_sq, self.neg_half_inv_var), dim=-1, keepdim=True, compute_kernel_config=self.ctx.compute_cfg)
+        return ttnn.add(quad, self.neg_log_prob_const_sum, **_acc(ttnn))
 
     def host_std(self) -> Any:
         return self.ctx.download(self.std, op="H-5", batch_sharded=False)[0, : self.dim]
@@ -527,13 +541,15 @@ class TTMLPModel:
         self.distribution = _make_distribution(ctx, mirror.distribution)
         self.output_dim = self.distribution.dim if self.distribution is not None else self.mlp.out_features
         self.output_dim_p = pad_up(self.output_dim)
+        self._obs_host_buf = None
 
     # -- host staging (H-3 concat + H-1 upload) ---------------------------------------------------------------------------
     def obs_to_device(self, obs: Any, into: Any = None) -> Any:
         """H-3 concat + H-1 upload; with `into` the data is written in place into that persistent device tensor (a traced step reads it)."""
         ctx = self.ctx
         ctx.check_batch(obs[self.obs_groups[0]].shape[0], "number of environments / samples")
-        buf = stage_obs(obs, self.obs_groups, self.obs_dim_p)
+        buf = stage_obs(obs, self.obs_groups, self.obs_dim_p, out=self._obs_host_buf)
+        self._obs_host_buf = buf
         ctx.host_ops.count("H-3", buf.numel() * 4)
         return ctx.upload_into(into, buf, op="H-1", batch_sharded=True)
 
@@ -541,7 +557,8 @@ class TTMLPModel:
         """Like `obs_to_device`, but into a ROW_MAJOR persistent tensor (cheap upload); the traced act step tilizes it on the device."""
         ctx = self.ctx
         ctx.check_batch(obs[self.obs_groups[0]].shape[0], "number of environments / samples")
-        buf = stage_obs(obs, self.obs_groups, self.obs_dim_p)
+        buf = stage_obs(obs, self.obs_groups, self.obs_dim_p, out=self._obs_host_buf)
+        self._obs_host_buf = buf
         ctx.host_ops.count("H-3", buf.numel() * 4)
         return ctx.upload_rm_into(into, buf, op="H-1", batch_sharded=True)
 

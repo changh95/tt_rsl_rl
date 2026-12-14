@@ -1,0 +1,90 @@
+{
+  "act_ms": 650.8658556267619,
+  "env_ms": 0.11008721776306629,
+  "process_ms": 108.47207810729742,
+  "returns_ms": 35.13252595439553,
+  "update_ms": 4094.478191109374,
+  "total_ms": 4882.426517084241,
+  "env_steps_per_s": 322148.0127752759,
+  "sections": {
+    "update.minibatch.replay": {
+      "total_ms": 11325.133122969419,
+      "calls": 60,
+      "ms_per_call": 188.752218716157
+    },
+    "act.compute": {
+      "total_ms": 1082.837178837508,
+      "calls": 72,
+      "ms_per_call": 15.039405261632055
+    },
+    "update.shuffle_gather": {
+      "total_ms": 714.4615191500634,
+      "calls": 3,
+      "ms_per_call": 238.1538397166878
+    },
+    "act.upload_obs": {
+      "total_ms": 469.0591199323535,
+      "calls": 72,
+      "ms_per_call": 6.514709999060465
+    },
+    "process_env_step": {
+      "total_ms": 322.3775194492191,
+      "calls": 72,
+      "ms_per_call": 4.477465547905821
+    },
+    "act.download_actions": {
+      "total_ms": 179.14395476691425,
+      "calls": 72,
+      "ms_per_call": 2.488110482873809
+    },
+    "update.pack_table": {
+      "total_ms": 118.35235892795026,
+      "calls": 3,
+      "ms_per_call": 39.450786309316754
+    },
+    "compute_returns": {
+      "total_ms": 104.71863485872746,
+      "calls": 3,
+      "ms_per_call": 34.90621161957582
+    },
+    "update.normalizers": {
+      "total_ms": 79.96803871355951,
+      "calls": 3,
+      "ms_per_call": 26.656012904519837
+    }
+  },
+  "backend": "tt",
+  "num_envs": 65536,
+  "hidden": [
+    512,
+    256,
+    128
+  ],
+  "num_steps": 24,
+  "trace": true,
+  "profile": true,
+  "mini_batches": 4,
+  "fidelity": "HiFi4",
+  "mesh": "1x1",
+  "chips": 1,
+  "host_ops": {
+    "calls": {
+      "H-6": 220,
+      "H-8": 216,
+      "H-5": 26,
+      "H-3": 125,
+      "H-1": 245,
+      "H-4": 125,
+      "H-2": 120
+    },
+    "bytes": {
+      "H-6": 1436132864,
+      "H-8": 864,
+      "H-5": 848,
+      "H-3": 3145728000,
+      "H-1": 4152360960,
+      "H-4": 1038090240,
+      "H-2": 377487360
+    }
+  }
+}
