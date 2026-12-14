@@ -1,0 +1,40 @@
+{
+  "backend": "TTPPO on one Blackhole chip (desktop-p150a), fp32 policy, math fidelity HiFi4, traced, unmodified OnPolicyRunner",
+  "envs": {
+    "cartpole_img": {
+      "seeds": {
+        "0": {
+          "iterations": 100,
+          "wall_s": 351.5,
+          "final_reward": 500.0
+        },
+        "1": {
+          "iterations": 100,
+          "wall_s": 351.6,
+          "final_reward": 500.0
+        },
+        "2": {
+          "iterations": 100,
+          "wall_s": 352.2,
+          "final_reward": 500.0
+        }
+      },
+      "num_envs": 512,
+      "num_steps_per_env": 24,
+      "criterion": {
+        "tt_final_rewards": [
+          500.0,
+          500.0,
+          500.0
+        ],
+        "tt_mean": 500.0,
+        "reference_mean": 500.0,
+        "reference_std": 0.0,
+        "threshold": 475.0,
+        "all_finite": true,
+        "passes": true
+      }
+    }
+  },
+  "total_wall_s": 1057.4
+}

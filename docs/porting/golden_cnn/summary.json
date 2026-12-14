@@ -1,0 +1,47 @@
+{
+  "rsl_rl_tag": "v5.5.2",
+  "distribution": "GaussianDistribution",
+  "std_type": "scalar",
+  "rnd": false,
+  "symmetry": false,
+  "distillation": false,
+  "rnn": null,
+  "torch": "2.11.0+cpu",
+  "python": "3.10.12",
+  "machine": {
+    "cpu_count": 32,
+    "threads_per_run": 8,
+    "parallel_runs": 3,
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35"
+  },
+  "final_window_iterations": 10,
+  "total_wall_s": 84.9,
+  "envs": {
+    "cartpole_img": {
+      "num_envs": 512,
+      "num_steps_per_env": 24,
+      "seeds": {
+        "0": {
+          "iterations": 100,
+          "wall_s": 80.7,
+          "final_reward": 500.0,
+          "first_reward": 21.67
+        },
+        "1": {
+          "iterations": 100,
+          "wall_s": 82.0,
+          "final_reward": 500.0,
+          "first_reward": 21.18
+        },
+        "2": {
+          "iterations": 100,
+          "wall_s": 82.4,
+          "final_reward": 500.0,
+          "first_reward": 21.09
+        }
+      },
+      "final_reward_mean": 500.0,
+      "final_reward_std": 0.0
+    }
+  }
+}

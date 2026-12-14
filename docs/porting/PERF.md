@@ -244,6 +244,12 @@ The partially observable cart-pole (`cartpole_po`), one layer, actor AND critic 
 At 4096 environments, GRU 256 the PPO update replay (20 mini-batch steps: each one the 24-step forward, the hand-written BPTT through 24 steps and the optimizer step) is 703 ms of the 884 ms; the rollout (act 41 + 15 + 12, process_env_step 44) is the rest. The update is a long chain of small ops (the recurrence cannot be batched over time), which is why small
 networks gain little (1.7x) while the CPU's cost grows with the batch (6 s). The end-to-end runs of `docs/porting/` (512 environments, GRU 64, 150 iterations, six seeds): TT 73.7 s per run, CPU 90.9 s (GRU); LSTM 62.2 s vs 51.8 s: at this size the CPU environment and the small kernels dominate, no speed-up is claimed there.
 
+## 7g. Convolutional models (`CNNModel`, Phase 8.6, post-v1)
+
+`cartpole_img` (2 x 8 x 8 image + 2D velocity vector, two 3x3 ELU convolutions stride 1 & 2, 8 channels, MLP head [64]), 512 environments x 24 steps, 4 mini-batches x 5 epochs, 100 iterations, Desktop p150a (1 chip traced) vs upstream CPU (Ryzen 9 7950X, 8 threads):
+* Wall time per 100-iteration run (3 seeds): TT traced **351.8 s** (~3.51 s/iter: collection 0.35 s, update 3.16 s) vs upstream CPU **81.7 s** (~0.82 s/iter) — **0.23x** (slower than CPU at this small size).
+* Why: `TTCNN` implements Conv2d via exact 3-bf16 im2col gathers (`ttnn.embedding` x 9 kernel offsets per layer forward + 9 adjoint gathers backward) for exact fp32 parity; at 8x8 images / 8 channels the gather+recombine overhead dominates the tiny matmuls. Native `ttnn.conv2d` is the future speed lever once fp32/bf16 parity is studied. End-to-end learning parity passes cleanly (500.0 vs 500.0 +- 0.0 across all 3 seeds).
+
 ## 8. Reproduce
 
 ```bash

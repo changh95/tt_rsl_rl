@@ -17,16 +17,22 @@ step() { # name command...
 }
 
 # one process per mesh: they share the mesh fixture (the whole-batch suites skip themselves on several chips, see conftest.py)
-SUITES="tests/tt/test_tt_modules.py tests/tt/test_tt_rollout.py tests/tt/test_tt_backward.py tests/tt/test_tt_update.py tests/tt/test_tt_checkpoint.py tests/tt/test_tt_hetero_update.py tests/tt/test_tt_hetero_checkpoint.py tests/tt/test_tt_rnd.py tests/tt/test_tt_rnd_update.py tests/tt/test_tt_rnd_checkpoint.py tests/tt/test_tt_symmetry.py tests/tt/test_tt_symmetry_update.py tests/tt/test_tt_distillation.py tests/tt/test_tt_rnn.py tests/tt/test_tt_rnn_update.py tests/tt/test_tt_rnn_checkpoint.py"
+CHIP0="${TT_SINGLE_CHIP:-$(bash -c 'source scripts/tray_env.sh >/dev/null && printf %s "$TT_FIRST_CHIP"')}"
+SUITES="tests/tt/test_tt_modules.py tests/tt/test_tt_rollout.py tests/tt/test_tt_backward.py tests/tt/test_tt_update.py tests/tt/test_tt_checkpoint.py tests/tt/test_tt_hetero_update.py tests/tt/test_tt_hetero_checkpoint.py tests/tt/test_tt_rnd.py tests/tt/test_tt_rnd_update.py tests/tt/test_tt_rnd_checkpoint.py tests/tt/test_tt_symmetry.py tests/tt/test_tt_symmetry_update.py tests/tt/test_tt_distillation.py tests/tt/test_tt_rnn.py tests/tt/test_tt_rnn_update.py tests/tt/test_tt_rnn_checkpoint.py tests/tt/test_tt_cnn.py tests/tt/test_tt_cnn_update.py tests/tt/test_tt_cnn_checkpoint.py"
 
 # shellcheck disable=SC2086
-step "1 chip: suites" scripts/tt_run.sh --chips 16 --timeout 1500 --tag p8f_1_suites -- python -m pytest -m tt $SUITES -q -p no:cacheprovider
-step "1 chip: trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_trace -- python -m pytest -m tt tests/tt/test_tt_trace.py -q -p no:cacheprovider
-step "1 chip: heteroscedastic trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_htrace -- python -m pytest -m tt tests/tt/test_tt_hetero_trace.py -q -p no:cacheprovider
-step "1 chip: RND trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_rtrace -- python -m pytest -m tt tests/tt/test_tt_rnd_trace.py -q -p no:cacheprovider
-step "1 chip: symmetry trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_strace -- python -m pytest -m tt tests/tt/test_tt_symmetry_trace.py -q -p no:cacheprovider
-step "1 chip: distillation trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_dtrace -- python -m pytest -m tt tests/tt/test_tt_distillation_trace.py -q -p no:cacheprovider
-step "1 chip: recurrent trace tests" scripts/tt_run.sh --chips 16 --timeout 600 --tag p8f_1_ntrace -- python -m pytest -m tt tests/tt/test_tt_rnn_trace.py -q -p no:cacheprovider
+step "1 chip: suites" scripts/tt_run.sh --chips "$CHIP0" --timeout 1500 --tag p8f_1_suites -- python -m pytest -m tt $SUITES -q -p no:cacheprovider
+step "1 chip: trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_trace -- python -m pytest -m tt tests/tt/test_tt_trace.py -q -p no:cacheprovider
+step "1 chip: heteroscedastic trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_htrace -- python -m pytest -m tt tests/tt/test_tt_hetero_trace.py -q -p no:cacheprovider
+step "1 chip: RND trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_rtrace -- python -m pytest -m tt tests/tt/test_tt_rnd_trace.py -q -p no:cacheprovider
+step "1 chip: symmetry trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_strace -- python -m pytest -m tt tests/tt/test_tt_symmetry_trace.py -q -p no:cacheprovider
+step "1 chip: distillation trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_dtrace -- python -m pytest -m tt tests/tt/test_tt_distillation_trace.py -q -p no:cacheprovider
+step "1 chip: recurrent trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_ntrace -- python -m pytest -m tt tests/tt/test_tt_rnn_trace.py -q -p no:cacheprovider
+step "1 chip: CNN trace tests" scripts/tt_run.sh --chips "$CHIP0" --timeout 600 --tag p8f_1_ctrace -- python -m pytest -m tt tests/tt/test_tt_cnn_trace.py -q -p no:cacheprovider
+if [ "${TT_MAX_MESH_SHAPE:-$(bash -c 'source scripts/tray_env.sh >/dev/null && printf %s "${TT_MAX_MESH_SHAPE:-2x4}"')}" = "1x1" ]; then
+  echo "phase 8 single-chip verification chain done $(date +%T) (1x1 host; multi-chip skipped)"
+  exit 0
+fi
 # shellcheck disable=SC2086
 step "1x2: suites" scripts/tt_run.sh --chips 16,17 --timeout 1500 --tag p8f_2_suites -- env TT_TEST_MESH=1x2 python -m pytest -m tt $SUITES -q -p no:cacheprovider
 step "1x2: multi-chip tests" scripts/tt_run.sh --chips 16,17 --timeout 1200 --tag p8f_2_multi -- env TT_TEST_MESH=1x2 python -m pytest -m tt tests/tt/test_tt_multichip.py tests/tt/test_tt_hetero_multichip.py tests/tt/test_tt_rnd_multichip.py tests/tt/test_tt_symmetry_multichip.py tests/tt/test_tt_distillation_multichip.py tests/tt/test_tt_rnn_multichip.py -q -p no:cacheprovider
