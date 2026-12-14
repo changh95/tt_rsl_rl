@@ -27,7 +27,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from rsl_rl_tt.testing.envs import ENV_NAMES, RECURRENT_ENV_CLASSES  # noqa: E402
+from rsl_rl_tt.testing.envs import ENV_NAMES, IMAGE_ENV_CLASSES, RECURRENT_ENV_CLASSES  # noqa: E402
 
 FINAL_WINDOW = 10  # "final reward" = mean of Train/mean_reward over the last 10 iterations
 
@@ -103,7 +103,7 @@ def _plot(env_name: str, curves: dict[int, list[dict]], out_png: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--envs", nargs="+", default=None, choices=ENV_NAMES + tuple(RECURRENT_ENV_CLASSES), help="default: the three standard envs (with --rnn: the partially observable cart-pole)")
+    ap.add_argument("--envs", nargs="+", default=None, choices=ENV_NAMES + tuple(RECURRENT_ENV_CLASSES) + tuple(IMAGE_ENV_CLASSES), help="default: the three standard envs (with --rnn: cartpole_po; with --cnn: cartpole_img)")
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     ap.add_argument("--iterations", type=int, default=None, help="override the per-env default (reference.REF_SPECS)")
     ap.add_argument("--threads", type=int, default=8, help="torch threads per run")
@@ -113,13 +113,14 @@ def main() -> None:
     ap.add_argument("--rnd", action="store_true", help="Random Network Distillation (Phase 8.2: reference.with_rnd)")
     ap.add_argument("--symmetry", action="store_true", help="symmetry augmentation + mirror loss (Phase 8.3: reference.with_symmetry)")
     ap.add_argument("--rnn", choices=("gru", "lstm"), default=None, help="recurrent actor and critic (Phase 8.5): the partially observable cart-pole with a GRU / LSTM")
+    ap.add_argument("--cnn", action="store_true", help="CNN image encoder actor and critic (Phase 8.6): cartpole_img")
     ap.add_argument("--distill", action="store_true", help="distillation (Phase 8.4): a student learns from a teacher; the teachers are upstream PPO runs made on first use in --teachers")
     ap.add_argument("--teachers", default=str(REPO / ".run" / "teachers"), help="directory of the teacher checkpoints <env>.pt (--distill)")
     ap.add_argument("--out", default=str(REPO / "docs" / "porting" / "golden"))
     ap.add_argument("--runs-dir", default=str(REPO / ".run" / "golden_runs"))
     args = ap.parse_args()
 
-    args.envs = args.envs or (["cartpole_po"] if args.rnn else list(ENV_NAMES))
+    args.envs = args.envs or (["cartpole_po"] if args.rnn else ["cartpole_img"] if args.cnn else list(ENV_NAMES))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     jobs = [(e, s) for e in args.envs for s in args.seeds]

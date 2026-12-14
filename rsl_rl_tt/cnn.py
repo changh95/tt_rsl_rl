@@ -254,12 +254,20 @@ class TTCNN:
         return total
 
     # -- forward ------------------------------------------------------------------------------------------------------------------------------------
+    def _reshape_tile(self, x: Any, shape: tuple[int, ...]) -> Any:
+        """Reshape a TILE tensor via ROW_MAJOR (contiguous view, zero tile-reshape kernel; works around ttnn 0.81.1 TILE-layout reshape hang with active traces)."""
+        if tuple(x.shape) == shape:
+            return x
+        ttnn = self.ctx.ttnn
+        return ttnn.to_layout(ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), shape), ttnn.TILE_LAYOUT)
+
     def to_rows(self, image: Any, batch: int) -> Any:
         """Flat observations [B, C H W] (torch's (c, y, x) order, columns padded) -> [B H W, C_in_p]."""
         ttnn = self.ctx.ttnn
         h, w = self.in_hw
         c = self.in_channels
-        x = ttnn.reshape(image[:, : c * h * w], (batch, c, h * w))
+        x = ttnn.to_layout(image, ttnn.ROW_MAJOR_LAYOUT)[:, : c * h * w]
+        x = ttnn.reshape(x, (batch, c, h * w))
         x = ttnn.permute(x, (0, 2, 1))  # [B, H W, C]
         x = ttnn.reshape(x, (batch * h * w, c))
         if self.in_c_p != c:
@@ -298,10 +306,10 @@ class TTCNN:
                 x = out
             else:  # global average pool over the spatial positions of every image
                 hw = op["hw_in"][0] * op["hw_in"][1]
-                x = ttnn.mean(ttnn.reshape(x, (batch, hw, x.shape[1])), dim=1, keepdim=False, compute_kernel_config=cfg)
+                x = ttnn.mean(self._reshape_tile(x, (batch, hw, x.shape[1])), dim=1, keepdim=False, compute_kernel_config=cfg)
                 cache.append({"op": op, "hw": hw})
         h, w = self.out_hw
-        latent = ttnn.reshape(x, (batch, h * w * self.out_c_p))
+        latent = self._reshape_tile(x, (batch, h * w * self.out_c_p))
         return latent, (cache if train else None)
 
     # -- backward -----------------------------------------------------------------------------------------------------------------------------------
@@ -311,7 +319,7 @@ class TTCNN:
         ttnn = ctx.ttnn
         cfg = ctx.compute_cfg
         h, w = self.out_hw
-        g = ttnn.reshape(d_latent, (batch * h * w, self.out_c_p))
+        g = self._reshape_tile(d_latent, (batch * h * w, self.out_c_p))
         grads: list = [None] * (2 * len(self.convs))
         first_conv = self.convs[0]
         U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
@@ -336,7 +344,7 @@ class TTCNN:
                 g = self._unpatch(geom, dparts, g.shape[1])
             elif op["op"] == "avgpool":
                 hw = entry["hw"]
-                g = ttnn.reshape(ttnn.multiply(ttnn.repeat(ttnn.reshape(g, (batch, 1, g.shape[1])), (1, hw, 1)), 1.0 / hw), (batch * hw, g.shape[1]))
+                g = self._reshape_tile(ttnn.multiply(ttnn.repeat(self._reshape_tile(g, (batch, 1, g.shape[1])), (1, hw, 1)), 1.0 / hw), (batch * hw, g.shape[1]))
             else:  # conv
                 i, geom, patches = op["index"], entry["geom"], entry["patches"]
                 grads[2 * i] = ttnn.matmul(patches, g, transpose_a=True, compute_kernel_config=cfg)

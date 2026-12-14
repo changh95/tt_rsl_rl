@@ -82,7 +82,7 @@ def test_upstream_checkpoint_resumes_on_tt_with_identical_device_state(tt_mesh, 
                 got = owner.weight_from_host(host)
             elif kind == "bias":
                 got = owner.bias_from_host(host)
-            elif kind == "rnn":
+            elif kind == "enc":
                 got = owner[0].weight_from_host(owner[1], owner[2], host)
             else:
                 got = host[0, : owner.dim]

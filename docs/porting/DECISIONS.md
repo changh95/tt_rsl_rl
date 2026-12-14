@@ -268,6 +268,11 @@ KMD 2.10.0 and this hardware is verified by the first device job.
 * **One new tolerance rule, `rnn_noise_factor` 20** (`TOLERANCES.md`; the PPO rows keep 10): the noise baseline of the update tests (upstream with gradient noise) cannot reproduce the matmul noise that accumulates through the T steps x layers of a recurrent forward; measured TT deviations are <= 4.6e-3 of the update (baseline 3.6e-4).
 * **Trap found on the way** (a test bug, not a defect): the device storage of several chips holds a chip's rows one chip after the other; a reference test that reshapes a download to `[steps, environments]` must undo that.
 
+### ADR-0007 amendment A-6 — 8.6 CNNModel (2026-12-14, assistant; the owner can veto)
+* **Design** (details in `POST_V1.md`): `rsl_rl_tt/cnn.py` (`TTCNN`, `TTCNNStack`) implements Conv2d (dilation 1, square kernel/stride, zero padding), ELU/ReLU/tanh, `MaxPool2d(3, 2, 1)` and `AdaptiveAvgPool2d(1)` on the device via exact 3-bf16 im2col gathers + HiFi4 matmuls and hand-written adjoint gathers; the MLP head's first layer uses a `row_map` so checkpoints and Adam moments match torch's `(c, y, x)` flatten layout bit for bit. No new allow-list entry and no new tolerance row (every component and update test fits within the v1 `mlp_forward` / `mlp_backward` / update rows).
+* **Two trace bugs root-caused and fixed**: (1) `_pad_rows` preallocated in `TTCNN.__init__` (lazy allocation violated T-15 and corrupted `test_traced_cnn_path_survives_load`); (2) TILE-layout `ttnn.reshape` changing `(3072, 512) -> (49152, 32)` hung Blackhole when traces were active (`TTNN_ISSUES.md` **T-18**), worked around by reshaping in `ROW_MAJOR_LAYOUT` (`_reshape_tile`).
+* **Refused with a reason**: `share_cnn_encoders`, `BatchNorm2d`/`LayerNorm`/`AdaptiveMaxPool2d`, and combining images with RND / symmetry / distillation / RNN. Multi-chip mesh tests deferred to Host B (QuietBox2).
+
 ## Host-computation allow-list (BRIEF 2-8)
 *H-7 (temporary host rollout storage, Phase 2) was retired on 2026-11-11: storage, GAE and mini-batches are on the device since Phase 3.*
 Silent torch/host fallbacks on the TT path are forbidden. Only the items below may run on the host. Each is counted by a
