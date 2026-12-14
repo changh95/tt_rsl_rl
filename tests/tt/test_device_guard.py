@@ -254,43 +254,75 @@ def test_list_open_tt_nodes_on_this_process_is_empty():
 
 
 # ---- real tray_env.sh / real sysfs (no device open) ------------------------------------------------------------------
-def test_tray_env_default_is_all_eight_chips():
-    exp = dev.load_expected_env()
+def _fake_galaxy_host_cfg(tmp_path: Path) -> Path:
+    cfg = tmp_path / "host_env.galaxy.sh"
+    cfg.write_text(
+        'export TT_TRAY_ID=3\n'
+        f'export TT_TRAY_NODE_BDFS="{" ".join(f"{n}={BDFS[n]}" for n in NODES)}"\n'
+        f'export TT_ALLOWED_DEV_NODES="{" ".join(f"/dev/tenstorrent/{n}" for n in NODES)}"\n'
+        f'export TT_DEFAULT_CHIPS="{" ".join(str(n) for n in NODES)}"\n'
+    )
+    return cfg
+
+
+def test_tray_env_default_is_all_eight_chips(tmp_path):
+    exp = dev.load_expected_env(host_config=_fake_galaxy_host_cfg(tmp_path))
     assert exp["TT_TRAY_ID"] == "3"
     assert exp["TT_TRAY_CHIPS"] == " ".join(map(str, NODES))
     assert exp["TT_VISIBLE_DEVICES"].split(",") == [BDFS[n] for n in NODES]
-    for name in ("TT_MESH_ID", "TT_MESH_HOST_RANK", "TT_MESH_GRAPH_DESC_PATH", "TT_METAL_VISIBLE_DEVICES", "TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+    for name in ("TT_HOST_CONFIG", "TT_MESH_ID", "TT_MESH_HOST_RANK", "TT_MESH_GRAPH_DESC_PATH", "TT_METAL_VISIBLE_DEVICES", "TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         assert exp[name] is None
     cfg = dev.check_env(exp, {k: v for k, v in exp.items() if v is not None})
     assert cfg.chips == tuple(NODES)
 
 
-def test_tray_env_matches_this_test_table():
+def test_tray_env_matches_this_test_table(tmp_path):
+    exp = dev.load_expected_env(host_config=_fake_galaxy_host_cfg(tmp_path))
     assert dev.check_env(expected_for(make_env()), make_env()).node_bdfs == dev.check_env(
-        dev.load_expected_env(), {k: v for k, v in dev.load_expected_env().items() if v is not None}
+        exp, {k: v for k, v in exp.items() if v is not None}
     ).node_bdfs
 
 
 @pytest.mark.parametrize("chips, expect", [("16", [16]), ("16,17", [16, 17]), ("23 22", [23, 22]), ("16 16 17", [16, 17])])
-def test_tray_env_chip_selection(chips, expect):
-    exp = dev.load_expected_env(chips)
+def test_tray_env_chip_selection(tmp_path, chips, expect):
+    exp = dev.load_expected_env(chips, host_config=_fake_galaxy_host_cfg(tmp_path))
     assert exp["TT_TRAY_CHIPS"].split() == [str(c) for c in expect]
     assert exp["TT_VISIBLE_DEVICES"].split(",") == [BDFS[c] for c in expect]
 
 
 @pytest.mark.parametrize("chips", ["15", "24", "0", "16 24", "abc", "", "16,,x"])
-def test_tray_env_rejects_other_chips(chips):
+def test_tray_env_rejects_other_chips(tmp_path, chips):
     with pytest.raises(dev.TrayGuardError):
-        dev.load_expected_env(chips)
+        dev.load_expected_env(chips, host_config=_fake_galaxy_host_cfg(tmp_path))
 
 
-def test_tray_env_refuses_when_executed_via_source_with_foreign_chip():
-    res = subprocess.run(["bash", "-c", f'TT_TRAY_CHIPS="3" source {TRAY_ENV}'], capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
-    assert res.returncode != 0 and "not one of the tray-3 nodes" in res.stderr
+def test_tray_env_refuses_when_executed_via_source_with_foreign_chip(tmp_path):
+    host_cfg = _fake_galaxy_host_cfg(tmp_path)
+    res = subprocess.run(
+        ["bash", "-c", f'TT_HOST_CONFIG="{host_cfg}" TT_TRAY_CHIPS="3" source {TRAY_ENV}'],
+        capture_output=True, text=True, env={"PATH": os.environ["PATH"]},
+    )
+    assert res.returncode != 0 and "not one of the tray-3 allowed nodes" in res.stderr
 
 
-@pytest.mark.skipif(not os.path.isdir("/sys/class/tenstorrent"), reason="no Tenstorrent sysfs class on this host")
+def test_tray_env_refuses_missing_host_config(tmp_path):
+    with pytest.raises(dev.TrayGuardError, match="host config"):
+        dev.load_expected_env(host_config=tmp_path / "does_not_exist.sh")
+
+
+@pytest.mark.skipif(not (REPO / "scripts" / "host_env.local.sh").is_file(), reason="no local host_env.local.sh configured")
+def test_live_host_tray_env_is_valid():
+    exp = dev.load_expected_env()
+    cfg = dev.check_env(exp, {k: v for k, v in exp.items() if v is not None})
+    assert len(cfg.chips) >= 1 and set(cfg.chips) <= set(cfg.node_bdfs)
+
+
+@pytest.mark.skipif(
+    not (os.path.isdir("/sys/class/tenstorrent") and (REPO / "scripts" / "host_env.local.sh").is_file()),
+    reason="no Tenstorrent sysfs class or host_env.local.sh on this host",
+)
 def test_sysfs_bdfs_of_allowed_nodes_match_tray_env():
-    """Reads only the sysfs symlinks of nodes 16..23 (no device open)."""
-    cfg = dev.check_env(dev.load_expected_env(), {k: v for k, v in dev.load_expected_env().items() if v is not None})
-    dev.verify_sysfs_bdfs(cfg)  # raises if /dev/tenstorrent/16..23 no longer map to the BDFs in tray_env.sh
+    """Reads only the sysfs symlinks of this host's allowed nodes (no device open)."""
+    exp = dev.load_expected_env()
+    cfg = dev.check_env(exp, {k: v for k, v in exp.items() if v is not None})
+    dev.verify_sysfs_bdfs(cfg)  # raises if this host's allowed nodes no longer map to the BDFs in host_env.local.sh

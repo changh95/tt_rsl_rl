@@ -16,9 +16,12 @@ docs/_build/
 .vscode
 
 # --- tt_rsl_rl additions ---
-# local runtime state (PID log, locks) and the dedicated venv
+# local runtime state (PID log, locks), local host device config (not committed to public repo), and the dedicated venv
 .run/
 .venv/
+scripts/host_env.local.sh
+.claude/settings.local.json
+.omc/
 # large artifacts must never be committed (checkpoints, raw logs, exported models, TB runs)
 *.pt
 *.pth
