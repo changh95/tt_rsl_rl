@@ -24,7 +24,7 @@ configuration. Environments (simulators) stay where they are (CPU or GPU).
 | 4 | 1-chip end-to-end training curves + bidirectional checkpoint & JIT/ONNX compatibility | **done** (`phase-4-done`) |
 | 5 | 1-chip performance (Metal traces, pre-allocation, bf16-split gather) | **done** (`phase-5-done`): 7.3–19.0× vs upstream CPU, [`PERF.md`](docs/porting/PERF.md) |
 | 6 | Multi-chip synchronous data parallel (`1×2`, `2×4` mesh, fp32 gather+sum collectives) | **done** (`phase-6-done`): 5.3× on 8 chips at 65,536 envs (1.47M steps/s, 69–100× vs CPU) |
-| 7 | Isaac Lab integration (ZeroMQ + raw float32 bridge, scripts, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)) | **done on TT host** (`phase-7-done`); live RTX 5090 same-host Isaac Lab verification next |
+| 7 | Isaac Lab integration (ZeroMQ + raw float32 bridge, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)) | **done** (`phase-7-done` + live Isaac Lab `v3.0.0` on Host A RTX 5090 ↔ p150a: `Cartpole` / `AnymalD` / `G1` all PASS + `play.py` replay & JIT/ONNX) |
 | 8.1 | Post-v1: `HeteroscedasticGaussianDistribution` (state-dependent std) on device | **done** (`phase-8-1-done`): 1 chip, `1×2`, `2×4` |
 | 8.2 | Post-v1: Random Network Distillation (`rnd_cfg`: intrinsic reward, predictor/target on device) | **done** (`phase-8-2-done`): 1 chip, `1×2`, `2×4` (+31% / iter) |
 | 8.3 | Post-v1: Symmetry (`symmetry_cfg`: data augmentation & mirror loss for affine mirrors) | **done** (`phase-8-3-done`): 1 chip, `1×2`, `2×4` (+38% / iter at K=2) |
@@ -39,14 +39,24 @@ configuration. Environments (simulators) stay where they are (CPU or GPU).
 
 All numbers preserve full fp32 parity (`docs/porting/TOLERANCES.md`) and traced == eager bit-identity. Full breakdowns and unfavorable small-batch regimes are in [`docs/porting/PERF.md`](docs/porting/PERF.md).
 
-| `num_envs` | `hidden` | Upstream CPU (32T) | Galaxy 1-chip (pre-opt) | Galaxy 8-chip (`2×4`, pre-opt) | Desktop p150a 1-chip (baseline) | **Desktop p150a 1-chip (optimized)** | p150a opt speedup |
+| `num_envs` | `hidden` | Upstream CPU (32T) | RTX 5090 (fp32 / TF32 / bf16) | Galaxy 8-chip (`2×4`) | Desktop p150a (baseline) | **Desktop p150a (opt fp32)** | p150a opt speedup |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 4,096 | `[512, 256, 128]` | 3,264 ms | 447 ms | 224 ms | 440 ms | **353 ms** (279k steps/s) | **1.25×** |
-| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 913 ms | 408 ms | 876 ms | **706 ms** (139k steps/s) | **1.24×** |
-| 16,384 | `[512, 256, 128]` | 19,986 ms | 1,469 ms | 409 ms | 1,552 ms | **1,222 ms** (322k steps/s) | **1.27×** |
-| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 3,743 ms | 757 ms | 3,805 ms | **3,199 ms** (123k steps/s) | **1.19×** |
-| 65,536 | `[512, 256, 128]` | 73,224 ms | 5,522 ms | **1,068 ms** (1.47M steps/s) | 6,021 ms | **4,819 ms** (326k steps/s) | **1.25×** |
-| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 12,530 ms | **2,376 ms** (100× vs CPU) | 15,752 ms | **13,463 ms** (117k steps/s) | **1.17×** |
+| 4,096 | `[512, 256, 128]` | 3,264 ms | 84 / 69 / 66 ms | 224 ms | 440 ms | **353 ms** (279k steps/s) | **1.25×** |
+| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 243 / 184 / 117 ms | 408 ms | 876 ms | **706 ms** (139k steps/s) | **1.24×** |
+| 16,384 | `[512, 256, 128]` | 19,986 ms | 202 / 167 / 109 ms | 409 ms | 1,552 ms | **1,222 ms** (322k steps/s) | **1.27×** |
+| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 837 / 608 / 354 ms | 757 ms | 3,805 ms | **3,199 ms** (123k steps/s) | **1.19×** |
+| 65,536 | `[512, 256, 128]` | 73,224 ms | 697 / 576 / 352 ms | **1,068 ms** (1.47M steps/s) | 6,021 ms | **4,819 ms** (326k steps/s) | **1.25×** |
+| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 3,177 / 2,243 / 1,278 ms | **2,376 ms** (100× vs CPU) | 15,752 ms | **13,463 ms** (117k steps/s) | **1.17×** |
+
+## Live Isaac Lab `v3.0.0` integration (RTX 5090 Newton ↔ Blackhole p150a over ZeroMQ `ipc://`)
+
+Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `newton 1.6.1`, `rsl-rl-lib 5.5.1`) serving 4,096 GPU environments to `rsl_rl_tt.ppo:TTPPO` on 1× Blackhole p150a (`scripts/run_phase7_isaac.sh`, [`docs/porting/ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)):
+
+| Task (4,096 envs) | Iters × Seeds | RTX 5090 GPU ref | Blackhole p150a TT | Bridge overhead | `play.py` 256-env eval + JIT/ONNX |
+|---|---|---:|---:|---:|---|
+| `Isaac-Cartpole` | 150 × 3 | 4.936 ± 0.010 (16.0 s) | **4.943** (26.7 s) **PASS** | 0.54 ms/step | **4.957** (300/300, 0 falls) |
+| `Isaac-Velocity-Flat-AnymalD` | 300 × 3 | 16.13 ± 2.72 (155 s) | **18.98** (235 s) **PASS** | 1.20 ms/step (3.7%) | **23.40** (982/1000, 246/256 timeouts) |
+| `Isaac-Velocity-Flat-G1` | 1500 × 1 | 28.37 (717 s) | **28.84** (1,256 s) **PASS** | 1.70 ms/step (4.9%) | **37.35** (1000/1000, **0 falls**) |
 
 ## Quickstart (per-host setup)
 

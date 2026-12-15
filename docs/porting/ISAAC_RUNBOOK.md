@@ -15,12 +15,13 @@ down, observations up); nothing else does. The agent configuration is taken from
 
 ## What is verified here, and what is not
 
-| Verified on the TT host (tests and recorded runs) | NOT verified here (no Isaac Lab, no GPU on this host) |
+| Verified (tests and recorded runs) | Notes |
 |---|---|
-| wire format, error path, timeout, `episode_length_buf`, `info` (`tests/tt/test_bridge.py`, 14 host tests) | `scripts/isaac_env_server.py --task ...`: written against the public Isaac Lab v2.3.0 `train.py` and `RslRlVecEnvWrapper` (BSD-3-Clause), never run |
-| the environment behind the bridge is indistinguishable from the same environment in process: step by step (obs, rewards, dones, time-outs, episode logs), and in training (upstream PPO: every logged scalar; TTPPO on a chip: every scalar and every parameter) | whether your Isaac Lab version trains with the rsl_rl 5.x configuration format (`actor` / `critic` / `algorithm` / `obs_groups`) that the TT backend needs |
-| the user-facing scripts end to end on loopback: tracking12, 300 iterations, TTPPO on one chip, configuration received from the server: identical to the in-process run in every logged scalar, golden criterion met (`docs/porting/isaac_loopback/`) | Isaac-Cartpole and the locomotion task: curves against the GPU reference, `play.py` replay of a TT checkpoint |
-| round trip and bandwidth on loopback (`docs/porting/PERF.md`, "Environment bridge") | latency and bandwidth of YOUR network |
+| wire format, error path, timeout, `episode_length_buf`, `info`, step timing telemetry (`tests/tt/test_bridge.py`, 17 host tests) | ZeroMQ + JSON header + raw float32 buffers (`rsl_rl_tt/bridge/`) |
+| environment behind the bridge is indistinguishable from in-process: step by step and in training (upstream PPO + `TTPPO`, `test_tt_bridge_device.py`, `docs/porting/isaac_loopback/`) | every logged scalar and parameter matches |
+| **live Isaac Lab `v3.0.0` on Host A (RTX 5090 Newton ↔ Blackhole p150a over `ipc://`, 2026-12-15)** | `Isaac-Cartpole` (3 seeds: 4.943 vs 4.936 PASS), `Isaac-Velocity-Flat-AnymalD` (3 seeds: 18.98 vs 16.13 PASS), `Isaac-Velocity-Flat-G1` (1500 iters: 28.84 vs 28.37 PASS); official `play.py` replay + JIT/ONNX export + 256-env eval PASS (`docs/porting/isaac_phase7/`, `PERF.md §7c`) |
+| `scripts/isaac_env_server.py --task ...` auto-detects Isaac Lab **3.x** (`launch_simulation`, Newton + Isaac Sim 6.2) and **2.x** (`AppLauncher`) | 3.x mode verified live; 2.x mode retained for compatibility |
+| multi-chip over real network (separate GPU host + 8-chip tray over TCP) | loopback/same-host `ipc://` verified; cross-host TCP follows identical commands |
 
 If anything in the Isaac mode of the server does not match your Isaac Lab version, keep these lines in your own launcher (everything else in the script is Isaac Lab boilerplate):
 
@@ -32,12 +33,21 @@ serve(env, "tcp://*:5555", agent_cfg=agent_cfg.to_dict())                    # b
 
 ## 0. Versions
 
-* The TT backend is pinned to **rsl_rl v5.5.2** (`rsl_rl/` in this repository is byte-identical to that tag). The configuration the GPU host sends must be in the rsl_rl 5.x format. Isaac Lab
-  v2.3.0's `train.py` still uses the older `policy:` format (rsl_rl 3.x); the Isaac Lab `main` branch uses `actor` / `critic` (`RslRlMLPModelCfg`). If the received configuration has no `actor` /
-  `critic` / `obs_groups`, `train_isaac.py` stops with a message saying so. Install `rsl-rl-lib==5.5.2` in the Isaac Lab Python for the GPU reference run and for `play.py`, so that checkpoints and
-  configurations mean the same on both sides.
-* The two Pythons may differ (the bridge carries JSON + raw float32 buffers, no pickle, no torch types). The server needs `numpy`, `pyzmq`, `torch` (all present in an Isaac Lab Python except possibly
-  `pyzmq`: `pip install pyzmq`).
+* The TT backend is pinned to **rsl_rl v5.5.2** (`rsl_rl/` in this repository is byte-identical to that tag). **Isaac Lab `v3.0.0`** (Python 3.12, `torch 2.11.0+cu130`, `newton 1.6.1`, optional `--extra isaacsim` for Isaac Sim 6.2) ships `rsl-rl-lib==5.5.1` and natively emits the v5 `actor` / `critic` / `algorithm` / `obs_groups` configuration format — verified end-to-end on Host A (`scripts/run_phase7_isaac.sh`). Note that Isaac Lab 3.x task IDs drop the `-v0` suffix (`Isaac-Cartpole`, `Isaac-Velocity-Flat-AnymalD`, `Isaac-Velocity-Rough-AnymalD`, `Isaac-Velocity-Flat-G1`).
+* The two Pythons may differ (e.g., Python 3.12 for Isaac Lab 3.0.0 and Python 3.10 for TTNN `.venv` on the same host via `ipc:///tmp/env.sock`). The server needs only `numpy`, `pyzmq`, and `torch` (`uv pip install pyzmq` in the Isaac Lab venv).
+
+## 0b. Same-host quickstart (RTX 5090 + Blackhole p150a, Isaac Lab v3.0.0)
+
+```bash
+# Terminal 1 (Isaac Lab Python 3.12 venv): serve GPU physics over local Unix socket
+# Add `--viz newton` or `--viz kit` to watch robots train live (e.g. stairs/rough terrain)
+.run/IsaacLab/.venv/bin/python scripts/isaac_env_server.py \
+  --task Isaac-Velocity-Rough-AnymalD --num_envs 1024 --seed 0 --endpoint ipc:///tmp/env.sock
+
+# Terminal 2 (TT Python 3.10 venv): train PPO on Blackhole p150a
+scripts/tt_run.sh --chips 0 --timeout 7200 --tag rough_anymal -- \
+  python scripts/train_isaac.py --endpoint ipc:///tmp/env.sock --iterations 2000 --log-dir .run/rough_anymal
+```
 
 ## 1. GPU host: get the code, start a reference run
 

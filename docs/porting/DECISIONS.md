@@ -118,11 +118,8 @@ upstream's `Normal.sample()` consumes (tested bit for bit), so TT and upstream d
 downloads goes through `TTContext` (counted per allow-list id; unknown ids raise; a host test forbids `from_torch`/`to_torch` elsewhere and
 forbids any torch import in the device-side model code).
 
-## ADR-0003 — Environment location and bridge  — *Accepted as the working plan (owner, 2026-11-10); the concrete bridge is decided in Phase 7 once ISAAC_HOST is known*
-The host has no NVIDIA GPU tooling (`ENV.md`), so Isaac Sim is assumed to run on a separate GPU host. Default plan
-(BRIEF 3.8 / Phase 7): `RemoteVecEnv` (an rsl_rl `VecEnv`) on the TT host talking to a small server wrapping the Isaac Lab
-env on the GPU host, ZeroMQ + raw float32 buffers; same-host would connect directly. Alternatives (gRPC, shared memory,
-Arrow Flight) and the measured round-trip/bandwidth are compared in Phase 7. Nothing is built before Phase 7.
+## ADR-0003 — Environment location and bridge  — *Accepted and verified (2026-12-15, Host A RTX 5090 Isaac Lab v3.0.0 <-> Blackhole p150a)*
+ZeroMQ + JSON header + raw float32 buffers (`rsl_rl_tt/bridge/`). Because Isaac Lab `v3.0.0` requires Python 3.12 (`torch 2.11+cu130`, `numpy>=2`) while `ttnn==0.81.1` requires Python 3.10 (`numpy<2`), the same-host setup (RTX 5090 + Blackhole p150a) also runs cleanly across the bridge over local Unix domain sockets (`ipc://`): measured overhead is **0.54 ms/step** (`Isaac-Cartpole`, 0.11 MB), **1.20 ms/step** (`Isaac-Velocity-Flat-AnymalD`, 1.05 MB, 3.7 % of iteration), and **1.70 ms/step** (`Isaac-Velocity-Flat-G1`, 2.75 MB, 4.9 % of iteration). All three tasks passed the Phase 4 learning-curve criterion against GPU reference runs and replayed in official Isaac Lab `play.py` with JIT/ONNX export (`docs/porting/isaac_phase7/`, `PERF.md §7c`).
 
 ## ADR-0004 — Multi-chip statistics synchronisation  — *Accepted incl. amendment A-1: gradient sum = gather + sum, not `all_reduce` (owner, 2026-11-10)*
 **Amendment A-1 (hardware measurement, 2026-11-10, 2x4 mesh on FABRIC_1D, `tests/tt/test_noise_floor_mesh.py`).** The stock fp32

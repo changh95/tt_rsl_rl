@@ -99,8 +99,13 @@ class EnvServer:
         if op == "step":
             import torch
 
+            t_srv0 = time.perf_counter()
             actions = torch.from_numpy(np.array(arrays["actions"], dtype=np.float32)).to(env.device)
+            t_env0 = time.perf_counter()
             obs, rewards, dones, extras = env.step(actions)
+            if hasattr(rewards, "is_cuda") and rewards.is_cuda:
+                torch.cuda.synchronize(rewards.device)
+            t_env1 = time.perf_counter()
             self.steps += 1
             out = _obs_arrays(obs)
             out["rewards"] = _np(rewards)
@@ -108,7 +113,8 @@ class EnvServer:
             for key, value in extras.items():
                 if key not in ("log", "episode") and hasattr(value, "detach"):  # tensor extras (time_outs, ...)
                     out[f"extras/{key}"] = _np(value, "uint8" if str(value.dtype) in ("torch.bool", "torch.uint8") else "float32")
-            return protocol.pack("step", out, {"log": _log_scalars(extras)})
+            t_srv1 = time.perf_counter()
+            return protocol.pack("step", out, {"log": _log_scalars(extras), "env_pure_s": t_env1 - t_env0, "env_step_s": t_srv1 - t_srv0})
         if op == "get_episode_length_buf":
             return protocol.pack("episode_length_buf", {"episode_length_buf": _np(env.episode_length_buf, "int64")})
         if op == "set_episode_length_buf":

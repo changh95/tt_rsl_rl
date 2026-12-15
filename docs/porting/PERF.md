@@ -73,6 +73,23 @@ Section profile (`--profile`, `[512, 256, 128]`, ms per iteration):
 * 4096 envs (total 367 ms vs 465): update replay 270.2 (20x 13.51 vs 18.15), act compute 20.0, shuffle+split 15.0, process 13.8, act upload 10.0 (vs 15.9), act download 6.2 (vs 9.3), normalizers 3.8, pack_table 2.7, compute_returns 2.6.
 * 65536 envs (total 4882 ms vs 6106): update replay 3775.0 (20x 188.75 vs 248.18), act compute 360.9, shuffle+split 238.2, act upload 156.4 (vs 203.9), process 107.5, act download 59.7 (vs 108.7), pack_table 39.5, compute_returns 34.9, normalizers 26.7.
 
+## 2c. Desktop RTX 5090 CUDA vs Blackhole p150a (same host, `rsl_rl v5.5.2`)
+
+Upstream `rsl_rl v5.5.2` on NVIDIA GeForce RTX 5090 (`torch 2.11.0+cu130`, `NullEnv` on `cuda:0`, `scripts/bench_matrix.py --backend cuda`, median of 5 iterations after 2 warm-ups, raw data `docs/porting/measurements/desktop_rtx5090_*.json`) compared side by side against Desktop Blackhole p150a (1 chip, traced fp32 HiFi4):
+
+| num_envs | hidden | RTX 5090 fp32 | RTX 5090 TF32 | RTX 5090 bf16 AMP | p150a TT (fp32) | gap vs fp32 | gap vs TF32 | gap vs bf16 AMP |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | [512, 256, 128] | 84 ms | 69 ms | 66 ms | **353 ms** | 4.2x | 5.1x | 5.4x |
+| 4096 | [1024, 1024, 512] | 243 ms | 184 ms | 117 ms | **706 ms** | 2.9x | 3.8x | 6.0x |
+| 16384 | [512, 256, 128] | 202 ms | 167 ms | 109 ms | **1222 ms** | 6.0x | 7.3x | 11.2x |
+| 16384 | [1024, 1024, 512] | 837 ms | 608 ms | 354 ms | **3199 ms** | 3.8x | 5.3x | 9.0x |
+| 65536 | [512, 256, 128] | 697 ms | 576 ms | 352 ms | **4819 ms** | 6.9x | 8.4x | 13.7x |
+| 65536 | [1024, 1024, 512] | 3177 ms | 2243 ms | 1278 ms | **13463 ms** | 4.2x | 6.0x | 10.5x |
+
+Gap analysis (hardware DRAM bandwidth ratio: RTX 5090 1,792 GB/s GDDR7 vs Blackhole p150a ~512 GB/s GDDR6 = **3.5x**):
+* On large MLPs in fp32 (`[1024, 1024, 512]`), p150a is already **2.9-4.2x** of RTX 5090 fp32 — close to the 3.5x DRAM bandwidth ratio.
+* On narrower MLPs (`[512, 256, 128]`) and against `bf16 AMP`, the gap widens to **6.0-13.7x** due to: (1) unfused `ttnn.linear` + `ttnn.elu` forward DRAM roundtrips, (2) low core utilization in `dW = X^T @ G` matmuls (tiny M x N output tiles over huge K = 24k..393k without split-K), (3) DRAM-interleaved activations instead of Blackhole's 165 MB on-chip L1 SRAM (`110 cores x 1.5 MB`), (4) fp32 activation/table bandwidth vs opt-in `bf16` (2x narrower + 1-piece `ttnn.embedding` shuffle instead of 3-bf16 split), and (5) untraced `process_env_step` + eager `shuffle`. Both fp32 and opt-in `bf16` levers are scheduled next.
+
 ## 3. What the trace buys
 
 Eager TT (same code, `trace` off) vs traced, 4096 envs: [512, 256, 128]: 833 -> 447 ms (**1.87x**; update 715 -> 332, act 91 -> 79); [1024, 1024, 512]: 901 -> 913 ms (**1.0x**).
@@ -202,6 +219,23 @@ time-outs up: 342 bytes per environment):
 * End to end on loopback with the user-facing scripts (`isaac_env_server.py --local-env tracking12` + `train_isaac.py`, TTPPO on one chip, traced, 300 iterations): 83 s against 77 s with the environment in process;
   7200 steps, mean round trip 2.1 ms (it includes the 2048-environment step of the CPU environment itself), 0.7 GB sent and 5.0 GB received. The recorded run reproduces the in-process run in every logged scalar
   (`docs/porting/isaac_loopback/`, `tests/tt/test_bridge.py`).
+
+### Live Isaac Lab v3.0.0 integration on Host A (RTX 5090 Newton <-> Blackhole p150a ZeroMQ `ipc://`, 2026-12-15)
+
+Same-host integration (`scripts/run_phase7_isaac.sh`): Isaac Lab `v3.0.0` (Python 3.12, `torch 2.11.0+cu130`, `newton 1.6.1`, `rsl-rl-lib 5.5.1`) serves 4,096 GPU environments over `ipc://` to Python 3.10 `.venv` (`rsl_rl v5.5.2`, `ttnn 0.81.1`, 1x Blackhole p150a traced fp32). Every task compared against unmodified Isaac Lab GPU reference training on the same RTX 5090 (Phase 4 criterion, `docs/porting/isaac_phase7/*.{json,png}`), plus TT checkpoint replay & JIT/ONNX export via official Isaac Lab `play.py`:
+
+| Task (4,096 envs, Newton) | Iters × Seeds | GPU ref reward (time) | TT p150a reward (time) | Pass? | TT `play.py` 256-env eval | Step RTT = env + bridge |
+|---|---|---:|---:|---|---:|---|
+| `Isaac-Cartpole` (`[32,32]`, 16 steps) | 150 × 3 | 4.936 ± 0.010 (**16.0 s**) | **4.943** (**26.7 s**, 178 ms/it) | **PASS** | **4.957** (300/300, 0 falls) | 3.86 = 3.33 + **0.54 ms** (0.11 MB/step) |
+| `Isaac-Velocity-Flat-AnymalD` (`[128,128,128]`, 24 steps) | 300 × 3 | 16.13 ± 2.72 (**155 s**) | **18.98** (**235 s**, 782 ms/it) | **PASS** | **23.40** (982/1000, 246/256 timeouts) | 20.09 = 18.89 + **1.20 ms** (1.05 MB/step) |
+| `Isaac-Velocity-Flat-G1` (`[256,128,128]`, 37 DoF, 24 steps) | 1500 × 1 | 28.37 (**717 s**, 478 ms/it) | **28.84** (**1,256 s**, 838 ms/it) | **PASS** | **37.35** (1000/1000, **0 falls**) | 19.20 = 17.51 + **1.70 ms** (2.75 MB/step) |
+
+Per-iteration latency breakdown on Host A (ms/iter, unprofiled `env`/`bridge` from full runs + TT sections from 20-iter `--profile` runs):
+* **`Isaac-Cartpole`** (178 ms/iter): GPU env 53.3 ms (30 %) · ZeroMQ `ipc://` bridge 8.6 ms (5 %) · TT `act` 16.2 ms (upload 5.8 + compute 5.6 + download 4.7) · TT `process` 14.4 ms · TT `returns` 4.5 ms · TT `update` 75.5 ms (20 replays 64.9 + shuffle 8.2 + pack 2.1).
+* **`Isaac-Velocity-Flat-AnymalD`** (782 ms/iter): GPU env 453.4 ms (58 %) · ZeroMQ `ipc://` bridge 28.8 ms (3.7 %) · TT `act` 31.1 ms (upload 10.2 + compute 12.2 + download 8.7) · TT `process` 32.8 ms · TT `returns` 6.6 ms · TT `update` 197.0 ms (20 replays 181.9 + shuffle 12.3 + pack 2.7).
+* **`Isaac-Velocity-Flat-G1`** (838 ms/iter): GPU env 420.2 ms (50 %) · ZeroMQ `ipc://` bridge 40.7 ms (4.9 %) · TT `act` 38.9 ms (upload 13.8 + compute 16.3 + download 8.8) · TT `process` 34.2 ms · TT `returns` 6.3 ms · TT `update` 230.0 ms (20 replays 210.3 + shuffle 16.4 + pack 3.3).
+
+On both locomotion tasks (`AnymalD` and `G1`), **ZeroMQ `ipc://` bridge overhead is under 5 %** of iteration time (1.20–1.70 ms/step), and GPU physics (`env.step`) accounts for 50–58 % of wall time.
 
 ## 7d. What RND costs (Phase 8.2, post-v1)
 

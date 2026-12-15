@@ -34,15 +34,19 @@ from rsl_rl_tt.testing.reference import CSV_LOGGER, make_train_cfg, RefSpec, REF
 class NullEnv(VecEnv):
     num_actions = 12
 
-    def __init__(self, num_envs: int, seed: int = 0) -> None:
+    def __init__(self, num_envs: int, seed: int = 0, device: str = "cpu") -> None:
         g = torch.Generator().manual_seed(seed)
-        self.num_envs, self.device, self.cfg = num_envs, "cpu", {}
+        self.num_envs, self.device, self.cfg = num_envs, device, {}
         self.max_episode_length = 1000
-        self.episode_length_buf = torch.zeros(num_envs, dtype=torch.long)
-        self._obs = TensorDict({"policy": torch.randn(num_envs, 36, generator=g), "privileged": torch.randn(num_envs, 48, generator=g)}, batch_size=[num_envs])
-        self._rewards = torch.randn(num_envs, generator=g) * 0.1
-        self._dones = torch.zeros(num_envs, dtype=torch.long)
-        self._extras = {"time_outs": torch.zeros(num_envs, dtype=torch.bool)}
+        self.episode_length_buf = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self._obs = TensorDict(
+            {"policy": torch.randn(num_envs, 36, generator=g).to(device), "privileged": torch.randn(num_envs, 48, generator=g).to(device)},
+            batch_size=[num_envs],
+            device=device,
+        )
+        self._rewards = (torch.randn(num_envs, generator=g) * 0.1).to(device)
+        self._dones = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self._extras = {"time_outs": torch.zeros(num_envs, dtype=torch.bool, device=device)}
 
     def get_observations(self):
         return self._obs
@@ -66,44 +70,68 @@ def env_step_cost_ms(num_envs: int, steps: int = 24, repeats: int = 3) -> float:
     return statistics.median(times[1:]) * 1e3
 
 
-def build(backend: str, num_envs: int, hidden: list[int], steps: int = 24, trace: bool = False, mini_batches: int | None = None, fidelity: str = "HiFi4", mesh: tuple[int, int] = (1, 1)):
-    algorithm = {**REF_SPECS["tracking12"].algorithm, **({"num_mini_batches": mini_batches} if mini_batches else {})}
+def build(
+    backend: str,
+    num_envs: int,
+    hidden: list[int],
+    steps: int = 24,
+    trace: bool = False,
+    mini_batches: int | None = None,
+    fidelity: str = "HiFi4",
+    mesh: tuple[int, int] = (1, 1),
+    mixed_precision: bool = False,
+):
+    algorithm = {
+        **REF_SPECS["tracking12"].algorithm,
+        **({"num_mini_batches": mini_batches} if mini_batches else {}),
+        **({"use_mixed_precision": True} if mixed_precision else {}),
+    }
     spec = RefSpec(num_envs=num_envs, num_steps=steps, iterations=1, hidden=tuple(hidden), algorithm=algorithm)
     torch.manual_seed(0)
-    env = NullEnv(num_envs)
+    device = "cuda:0" if backend == "cuda" else "cpu"
+    env = NullEnv(num_envs, device=device)
     cfg = make_train_cfg("tracking12", spec, logger=None)
     cfg["check_for_nan"] = False  # the real runner checks env tensors on the host; not part of the algorithm cost
     if backend == "tt":
         cfg["algorithm"]["class_name"] = "rsl_rl_tt.ppo:TTPPO"
         cfg["algorithm"]["tt_cfg"] = {"mesh_shape": list(mesh), "math_fidelity": fidelity, **({"trace": True} if trace else {})}
-    return OnPolicyRunner(env, cfg, log_dir=None, device="cpu"), env, spec
+    return OnPolicyRunner(env, cfg, log_dir=None, device=device), env, spec
 
 
 def run_iterations(alg, env, spec, iters: int, warmup: int) -> dict:
     alg.train_mode()
     obs = env.get_observations()
+    is_cuda = str(env.device).startswith("cuda")
+    sync = torch.cuda.synchronize if is_cuda else (lambda: None)
     rows = []
     timer = getattr(alg, "timer", None)
     for it in range(warmup + iters):
         if timer is not None and it == warmup:
             timer.reset()
+        sync()
         t0 = time.perf_counter()
         t_act = t_env = t_proc = 0.0
         with torch.inference_mode():
             for _ in range(spec.num_steps):
+                sync()
                 a0 = time.perf_counter()
                 actions = alg.act(obs)
+                sync()
                 a1 = time.perf_counter()
                 obs, rewards, dones, extras = env.step(actions)
+                sync()
                 a2 = time.perf_counter()
                 alg.process_env_step(obs, rewards, dones, extras)
+                sync()
                 a3 = time.perf_counter()
                 t_act, t_env, t_proc = t_act + (a1 - a0), t_env + (a2 - a1), t_proc + (a3 - a2)
             r0 = time.perf_counter()
             alg.compute_returns(obs)
+            sync()
             t_ret = time.perf_counter() - r0
         u0 = time.perf_counter()
         alg.update()
+        sync()
         t_upd = time.perf_counter() - u0
         rows.append({"act": t_act, "env": t_env, "process": t_proc, "returns": t_ret, "update": t_upd, "total": time.perf_counter() - t0})
         print(f"  iteration {it}{' (warm-up)' if it < warmup else ''}: " + ", ".join(f"{k} {v * 1e3:.0f} ms" for k, v in rows[-1].items()), flush=True)
@@ -117,7 +145,7 @@ def run_iterations(alg, env, spec, iters: int, warmup: int) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=("cpu", "tt"), required=True)
+    ap.add_argument("--backend", choices=("cpu", "tt", "cuda"), required=True)
     ap.add_argument("--envs", type=int, required=True)
     ap.add_argument("--hidden", type=int, nargs="+", required=True)
     ap.add_argument("--steps", type=int, default=24)
@@ -129,10 +157,15 @@ def main() -> None:
     ap.add_argument("--mini-batches", type=int, default=None, help="override num_mini_batches (upstream default 4); the matrix at 65536 envs may need more to fit the device memory")
     ap.add_argument("--fidelity", default="HiFi4", help="TT only: math fidelity of matmuls/reductions (precision experiment when not HiFi4)")
     ap.add_argument("--mesh", default="1x1", help="TT only: mesh shape RxC of the chips of this job (Phase 6: 1x1, 1x2 with --chips 16,17, 2x4 with all eight); num_envs is the TOTAL over the chips")
+    ap.add_argument("--tf32", action="store_true", help="CUDA only: enable TF32 matmul (Isaac Lab default)")
+    ap.add_argument("--bf16-amp", action="store_true", help="CUDA only: enable upstream PPO use_mixed_precision=True (bf16 autocast)")
     ap.add_argument("--env-cost", action="store_true", help="host only: time the real CPU tracking12 environment at this size instead of the algorithm")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
+    if args.backend == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = bool(args.tf32)
+        torch.backends.cudnn.allow_tf32 = bool(args.tf32)
     if args.env_cost:
         res = {"num_envs": args.envs, "num_steps": args.steps, "env_step_ms_per_iteration": env_step_cost_ms(args.envs, args.steps)}
         print(json.dumps(res, indent=1))
@@ -140,12 +173,17 @@ def main() -> None:
             Path(args.out).write_text(json.dumps(res, indent=2))
         return
     mesh = tuple(int(v) for v in args.mesh.split("x"))
-    runner, env, spec = build(args.backend, args.envs, args.hidden, args.steps, args.trace, args.mini_batches, args.fidelity, mesh)
+    runner, env, spec = build(args.backend, args.envs, args.hidden, args.steps, args.trace, args.mini_batches, args.fidelity, mesh, mixed_precision=args.bf16_amp)
     if args.backend == "tt" and args.profile:
         runner.alg.timer.enabled = True
     print(f"backend={args.backend} envs={args.envs} hidden={args.hidden} steps={args.steps} trace={args.trace} profile={args.profile} mini_batches={args.mini_batches or 4}", flush=True)
     res = run_iterations(runner.alg, env, spec, args.iters, args.warmup)
-    res.update({"backend": args.backend, "num_envs": args.envs, "hidden": args.hidden, "num_steps": args.steps, "trace": args.trace, "profile": args.profile, "mini_batches": args.mini_batches or 4, "fidelity": args.fidelity, "mesh": args.mesh, "chips": mesh[0] * mesh[1]})
+    res.update({
+        "backend": args.backend, "num_envs": args.envs, "hidden": args.hidden, "num_steps": args.steps,
+        "trace": args.trace, "profile": args.profile, "mini_batches": args.mini_batches or 4,
+        "fidelity": args.fidelity, "mesh": args.mesh, "chips": mesh[0] * mesh[1],
+        **({"tf32": bool(args.tf32), "bf16_amp": bool(args.bf16_amp), "gpu_name": torch.cuda.get_device_name(0)} if args.backend == "cuda" else {}),
+    })
     if args.backend == "tt":
         res["host_ops"] = runner.alg.ctx.host_ops.snapshot()
     print(json.dumps({k: v for k, v in res.items() if k != "sections"}, indent=1))

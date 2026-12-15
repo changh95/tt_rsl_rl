@@ -280,3 +280,26 @@ def test_committed_loopback_run_through_the_scripts_is_identical_to_the_in_proce
                 assert a[col] == b[col], f"iteration {a['iteration']}: {col}"
     report = json.loads((docs / "isaac_loopback" / "compare_vs_golden.json").read_text())
     assert report["passes"] and report["all_finite"] and report["tt_mean"] >= report["threshold"]
+
+
+def test_step_telemetry_records_server_env_timing(endpoint):
+    s = served(make_env("cartpole", 64, seed=0), endpoint)
+    try:
+        for _ in range(5):
+            s.client.step(torch.zeros(64, 1))
+        st = s.client.stats
+        assert len(st.step_rtt_s) == len(st.env_step_s) == len(st.env_pure_s) == 5
+        assert all(0.0 <= pure <= srv <= rtt + 1e-4 for pure, srv, rtt in zip(st.env_pure_s, st.env_step_s, st.step_rtt_s))
+    finally:
+        s.close()
+
+
+def test_committed_phase7_isaac_lab_runs_pass_acceptance_criterion():
+    """docs/porting/isaac_phase7: live Isaac Lab v3.0.0 (Newton on RTX 5090 <-> Blackhole p150a TT over ipc://) learning curves pass the Phase 4 criterion against GPU reference runs."""
+    import json
+    import pathlib
+
+    d = pathlib.Path(__file__).resolve().parents[2] / "docs" / "porting" / "isaac_phase7"
+    for name in ("cartpole", "anymal_d", "g1"):
+        report = json.loads((d / f"{name}.json").read_text())
+        assert report["passes"] and report["all_finite"] and report["tt_mean"] >= report["threshold"], name

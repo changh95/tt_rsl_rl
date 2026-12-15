@@ -43,6 +43,7 @@ def main() -> None:
     ap.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for the environment server's reply before reporting a hang")
     ap.add_argument("--threads", type=int, default=4, help="torch threads for the host-side work")
     ap.add_argument("--seed", type=int, default=None, help="override the seed of the agent configuration")
+    ap.add_argument("--profile", action="store_true", help="enable TTPPO section timer (adds device syncs; writes profile.json)")
     ap.add_argument("--keep-server", action="store_true", help="do not ask the server to stop when training ends")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -62,6 +63,8 @@ def main() -> None:
     (log_dir / "agent_cfg_used.json").write_text(json.dumps(cfg, indent=1, default=repr))
 
     runner = OnPolicyRunner(env, cfg, log_dir=str(log_dir), device="cpu")
+    if args.profile and hasattr(runner.alg, "timer"):
+        runner.alg.timer.enabled = True
     iterations = args.iterations if args.iterations is not None else int(cfg.get("max_iterations", 100))
     t0 = time.time()
     try:
@@ -70,7 +73,30 @@ def main() -> None:
         wall = time.time() - t0
         s = env.stats
         steps = s.calls.get("step", 0)
-        print(f"{iterations} iterations in {wall:.0f} s; bridge: {steps} steps, mean round trip {1e3 * sum(s.step_rtt_s) / max(steps, 1):.2f} ms, "
+        mean_rtt_ms = 1e3 * sum(s.step_rtt_s) / max(steps, 1)
+        mean_env_ms = 1e3 * sum(s.env_step_s) / max(len(s.env_step_s), 1) if s.env_step_s else None
+        mean_env_pure_ms = 1e3 * sum(s.env_pure_s) / max(len(s.env_pure_s), 1) if s.env_pure_s else None
+        mean_bridge_ms = (mean_rtt_ms - mean_env_ms) if mean_env_ms is not None else None
+        timing = {
+            "iterations": iterations,
+            "num_envs": env.num_envs,
+            "num_steps_per_env": int(cfg["num_steps_per_env"]),
+            "wall_s": wall,
+            "ms_per_iter": 1e3 * wall / max(iterations, 1),
+            "steps": steps,
+            "mean_step_rtt_ms": mean_rtt_ms,
+            "mean_env_step_ms": mean_env_ms,
+            "mean_env_pure_ms": mean_env_pure_ms,
+            "mean_bridge_ms": mean_bridge_ms,
+            "sent_bytes": s.sent_bytes,
+            "received_bytes": s.received_bytes,
+            "profiled": bool(args.profile),
+        }
+        if args.profile and hasattr(runner.alg, "timer"):
+            timing["tt_sections"] = runner.alg.timer.report()
+        (log_dir / "timing.json").write_text(json.dumps(timing, indent=2))
+        extra = f" (env {mean_env_ms:.2f} ms, pure {mean_env_pure_ms:.2f} ms, bridge {mean_bridge_ms:.2f} ms)" if mean_env_ms is not None else ""
+        print(f"{iterations} iterations in {wall:.1f} s ({timing['ms_per_iter']:.1f} ms/iter); bridge: {steps} steps, mean round trip {mean_rtt_ms:.2f} ms{extra}, "
               f"{s.sent_bytes / 1e6:.0f} MB sent, {s.received_bytes / 1e6:.0f} MB received", flush=True)
         if hasattr(runner.alg, "release_traces"):
             runner.alg.release_traces()

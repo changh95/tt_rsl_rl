@@ -1,0 +1,26 @@
+{
+  "act_ms": 9.172496618703008,
+  "env_ms": 0.10733073577284813,
+  "process_ms": 2.528053941205144,
+  "returns_ms": 1.3000748585909605,
+  "update_ms": 51.704500103369355,
+  "total_ms": 65.78516797162592,
+  "env_steps_per_s": 1494318.598417198,
+  "backend": "cuda",
+  "num_envs": 4096,
+  "hidden": [
+    512,
+    256,
+    128
+  ],
+  "num_steps": 24,
+  "trace": false,
+  "profile": false,
+  "mini_batches": 4,
+  "fidelity": "HiFi4",
+  "mesh": "1x1",
+  "chips": 1,
+  "tf32": true,
+  "bf16_amp": true,
+  "gpu_name": "NVIDIA GeForce RTX 5090"
+}

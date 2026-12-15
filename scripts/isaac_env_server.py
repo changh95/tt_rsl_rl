@@ -44,8 +44,56 @@ def run_local(args) -> None:
     serve(env, args.endpoint, agent_cfg=cfg)
 
 
+def _is_isaaclab_v3() -> bool:
+    import isaaclab.app as isaaclab_app
+
+    return hasattr(isaaclab_app, "launch_simulation")
+
+
+def run_isaac_v3(args) -> None:
+    """Isaac Lab 3.x mode: Newton (default) or Kit/PhysX via `launch_simulation` + `RslRlVecEnvWrapper`."""
+    import contextlib
+
+    import warp as wp
+
+    wp.config.enable_backward = False
+
+    from isaaclab.app import launch_simulation
+    from isaaclab.envs import DirectMARLEnvCfg
+    from isaaclab.utils import to_dict
+    from isaaclab.utils.io import dump_yaml
+
+    import isaaclab_tasks  # noqa: F401
+    from isaaclab_tasks.utils import resolve_task_config
+
+    from isaaclab_rl.entrypoints.common import apply_env_overrides, close_env, create_isaaclab_env
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, check_rsl_rl_version, handle_deprecated_rsl_rl_cfg
+
+    from rsl_rl_tt.bridge.server import serve
+
+    installed_version = check_rsl_rl_version()
+    env_cfg, agent_cfg = resolve_task_config(args.task, args.agent)
+    with launch_simulation(env_cfg, args), contextlib.ExitStack() as cleanup:
+        agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed_version)
+        if args.seed is not None:
+            agent_cfg.seed = args.seed
+        apply_env_overrides(args, env_cfg)
+        env_cfg.seed = agent_cfg.seed
+        env = create_isaaclab_env(
+            args.task,
+            env_cfg,
+            args,
+            convert_marl_to_single_agent=isinstance(env_cfg, DirectMARLEnvCfg),
+        )
+        cleanup.callback(lambda: close_env(env))
+        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+        if args.dump_agent_cfg:
+            dump_yaml(args.dump_agent_cfg, agent_cfg)
+        serve(env, args.endpoint, agent_cfg=to_dict(agent_cfg))
+
+
 def run_isaac(args, hydra_args) -> None:
-    """Isaac Lab mode: the structure of Isaac Lab v2.3.0 `train.py`, with `serve(...)` where the runner would be created."""
+    """Isaac Lab 2.x mode: the structure of Isaac Lab v2.3.0 `train.py`, with `serve(...)` where the runner would be created."""
     # the simulator must be launched before any other Isaac Lab import (same order as train.py)
     from isaaclab.app import AppLauncher
 
@@ -91,7 +139,7 @@ def run_isaac(args, hydra_args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--task", help="Isaac Lab task id, e.g. Isaac-Cartpole-v0 (needs the Isaac Lab python)")
+    mode.add_argument("--task", help="Isaac Lab task id, e.g. Isaac-Cartpole (3.x) or Isaac-Cartpole-v0 (2.x)")
     mode.add_argument("--local-env", choices=("cartpole", "pendulum", "tracking12"), help="CPU test environment of this repository (loopback validation)")
     ap.add_argument("--endpoint", default="tcp://*:5555", help="ZeroMQ endpoint to bind: tcp://*:5555 (all interfaces), tcp://127.0.0.1:5555, ipc:///tmp/env.sock")
     ap.add_argument("--num_envs", type=int, default=None, help="number of environments (default: the task's / the reference spec's)")
@@ -99,11 +147,23 @@ def main() -> None:
     ap.add_argument("--agent", default="rsl_rl_cfg_entry_point", help="Isaac Lab: name of the agent configuration entry point")
     ap.add_argument("--dump-agent-cfg", default=None, help="also write the agent configuration to this file (Isaac Lab: YAML like params/agent.yaml; local: JSON)")
     if "--task" in sys.argv:
-        from isaaclab.app import AppLauncher
+        if _is_isaaclab_v3():
+            from isaaclab.app import add_launcher_args
+            from isaaclab_rl.entrypoints.common import add_frontend_args, set_hydra_args
+            from isaaclab_tasks.utils import setup_preset_cli
 
-        AppLauncher.add_app_launcher_args(ap)
-        args, hydra_args = ap.parse_known_args()
-        run_isaac(args, hydra_args)
+            add_frontend_args(ap)
+            add_launcher_args(ap)
+            ap.add_argument("--headless", action="store_true", default=False, help="no-op compatibility flag (Isaac Lab 3.x is headless by default)")
+            args, remaining = setup_preset_cli(ap, sys.argv[1:])
+            set_hydra_args(remaining)
+            run_isaac_v3(args)
+        else:
+            from isaaclab.app import AppLauncher
+
+            AppLauncher.add_app_launcher_args(ap)
+            args, hydra_args = ap.parse_known_args()
+            run_isaac(args, hydra_args)
     else:
         run_local(ap.parse_args())
 

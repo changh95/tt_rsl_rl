@@ -34,14 +34,20 @@ class BridgeStats:
     sent_bytes: int = 0
     received_bytes: int = 0
     step_rtt_s: list[float] = field(default_factory=list)
+    env_step_s: list[float] = field(default_factory=list)
+    env_pure_s: list[float] = field(default_factory=list)
 
-    def add(self, op: str, dt: float, sent: int, received: int) -> None:
+    def add(self, op: str, dt: float, sent: int, received: int, meta: dict | None = None) -> None:
         self.calls[op] = self.calls.get(op, 0) + 1
         self.seconds[op] = self.seconds.get(op, 0.0) + dt
         self.sent_bytes += sent
         self.received_bytes += received
         if op == "step":
             self.step_rtt_s.append(dt)
+            if meta and "env_step_s" in meta:
+                self.env_step_s.append(float(meta["env_step_s"]))
+            if meta and "env_pure_s" in meta:
+                self.env_pure_s.append(float(meta["env_pure_s"]))
 
 
 class RemoteVecEnv(VecEnv):
@@ -81,8 +87,8 @@ class RemoteVecEnv(VecEnv):
             raise TimeoutError(f"no reply to {op!r} from the environment server at {self.endpoint} within {self.timeout_s:.0f} s")
         reply = self._sock.recv_multipart(copy=False)
         dt = time.perf_counter() - t0
-        self.stats.add(op, dt, protocol.nbytes(frames), protocol.nbytes(reply))
         rop, rarrays, rmeta = protocol.unpack(reply)
+        self.stats.add(op, dt, protocol.nbytes(frames), protocol.nbytes(reply), rmeta)
         if rop == "error":
             raise RemoteEnvError(f"{rmeta.get('error')}\n--- server traceback ---\n{rmeta.get('trace')}")
         return rop, rarrays, rmeta
