@@ -71,4 +71,4 @@ matplotlib, pandas, pyyaml, seaborn (+ contourpy, cycler, fonttools, kiwisolver,
 | KMD / firmware | `tenstorrent` KMD 2.12.0, firmware bundle 19.15.0 |
 | ttnn / sfpi | PyPI wheel `ttnn==0.81.1` + venv-local `sfpi 7.89.0` (verified working with KMD 2.12.0 / FW 19.15.0) |
 | Host device config | Git-ignored `scripts/host_env.local.sh` (template `scripts/host_env.example.sh`), loaded by `scripts/tray_env.sh` and `.claude/hooks/tray_guard.py`; `unshare -Urm` namespace masking verified |
-| Isaac Sim / Lab | Isaac Sim 5.1.0-rc.19 present; Isaac Lab not installed yet (deferred to Phase 7) |
+| Isaac Lab / Sim (Phase 7, 2026-12-15) | Separate Python 3.12 `uv` venv under `.run/IsaacLab/.venv` (git-ignored): Isaac Lab `v3.0.0`, `torch 2.11.0+cu130`, `newton 1.6.1`, `warp-lang 1.17.0`, `rsl-rl-lib 5.5.1`, `pyzmq 27.3.0` (optional `--extra isaacsim` adds Isaac Sim 6.2). Connects to `.venv` (Python 3.10 TTNN) over local ZeroMQ `ipc://`. |

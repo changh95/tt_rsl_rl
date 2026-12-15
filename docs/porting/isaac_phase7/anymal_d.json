@@ -1,0 +1,29 @@
+{
+  "metric": "Train/mean_reward",
+  "reference_finals": [
+    15.800768280029297,
+    19.618420219421388,
+    12.980874824523926
+  ],
+  "reference_mean": 16.13335444132487,
+  "reference_std": 2.719952497544166,
+  "tt_finals": [
+    17.04130453211069,
+    19.92270695238933,
+    19.963178872659803
+  ],
+  "tt_mean": 18.975730119053274,
+  "threshold": 13.413401943780702,
+  "all_finite": true,
+  "passes": true,
+  "reference_iterations": [
+    300,
+    300,
+    300
+  ],
+  "tt_iterations": [
+    300,
+    300,
+    300
+  ]
+}
