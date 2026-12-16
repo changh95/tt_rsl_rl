@@ -247,3 +247,60 @@ class TTRolloutStorage:
         if self.rnd_source:
             out["rnd_obs"] = {"actor": actor_obs, "critic": critic_obs, "own": view(self.col_rnd, self.col_rnd + self.rnd_dim_p) if self.rnd_own else None}[self.rnd_source]
         return out
+
+    # -- hybrid bf16-obs + exact-fp32-scalars shuffle (opt-in bf16 mixed precision) --------------------------------------
+    def packed_table_bf16(self) -> tuple[Any, Any]:
+        """Return `(obs_bf16 [batch, col_action], tail_fp32 [batch, width - col_action])`: observations cast to bf16 for 1-piece direct embedding gather,
+        while actions, old_mean, values, returns, advantages, and old_logp stay exact fp32."""
+        ttnn = self.ctx.ttnn
+        assert self.returns is not None, "compute_returns() must run before update()"
+        obs_parts = [ttnn.typecast(self.all_actor_obs(), ttnn.bfloat16)]
+        if not self.share_obs:
+            obs_parts.append(ttnn.typecast(self._cat("critic_obs"), ttnn.bfloat16))
+        obs_bf16 = obs_parts[0] if len(obs_parts) == 1 else ttnn.concat(obs_parts, dim=1)
+        scalars = None
+        for name, column in (("value", self._cat("value")), ("returns", self.returns), ("advantages", self.advantages), ("old_logp", self._cat("logp"))):
+            block = ttnn.multiply(column, self._unit(name))
+            scalars = block if scalars is None else ttnn.add(scalars, block)
+        tail_fp32 = ttnn.concat([self._cat("action"), self._cat("mean"), scalars], dim=1)
+        return obs_bf16, tail_fp32
+
+    def shuffle_bf16(self, obs_bf16: Any, tail_fp32: Any, permutation: Any) -> tuple[Any, Any]:
+        """Single `ttnn.embedding` gather over `[obs_bf16 | 2-bf16-split(tail_fp32)]`: obs stay bf16 (~3x faster gather), scalars/actions retain ~16 bits of mantissa (rel <= 1.5e-5, 80x tighter than matmul floor)."""
+        ttnn = self.ctx.ttnn
+        n = self.local_batch_size
+        w_obs = self.col_action
+        w_tail = self.width - self.col_action
+        h1 = ttnn.typecast(tail_fp32, ttnn.bfloat16)
+        r1 = ttnn.subtract(tail_fp32, ttnn.typecast(h1, ttnn.float32))
+        h2 = ttnn.typecast(r1, ttnn.bfloat16)
+        combined = ttnn.to_layout(ttnn.concat([obs_bf16, h1, h2], dim=1), ttnn.ROW_MAJOR_LAYOUT)
+        total_w = w_obs + 2 * w_tail
+        gathered = ttnn.to_layout(ttnn.reshape(ttnn.embedding(permutation, combined, layout=ttnn.ROW_MAJOR_LAYOUT), (n, total_w)), ttnn.TILE_LAYOUT)
+        obs_gath = gathered[:, :w_obs]
+        p0 = ttnn.typecast(gathered[:, w_obs : w_obs + w_tail], ttnn.float32)
+        p1 = ttnn.typecast(gathered[:, w_obs + w_tail : w_obs + 2 * w_tail], ttnn.float32)
+        tail_gath = ttnn.add(p0, p1)
+        return obs_gath, tail_gath
+
+    def split_slice_bf16(self, obs_bf16: Any, tail_fp32: Any, row_start: int, row_end: int) -> dict:
+        """Column views for `(obs_bf16, tail_fp32)` mini-batch `[row_start:row_end]`."""
+        actor_obs = obs_bf16[row_start:row_end, self.col_actor : self.col_actor + self.actor_dim_p]
+        critic_obs = actor_obs if self.share_obs else obs_bf16[row_start:row_end, self.col_critic : self.col_critic + self.critic_dim_p]
+        t0 = self.col_action
+        tview = lambda a, b: tail_fp32[row_start:row_end, a - t0 : b - t0]
+        scalars = tview(self.col_scalars, self.col_scalars + SCALAR_BLOCK)
+        sc = lambda name: scalars[:, SCALAR_COLS[name] : SCALAR_COLS[name] + 1]
+        out = {
+            "actor_obs": actor_obs,
+            "critic_obs": critic_obs,
+            "actions": tview(self.col_action, self.col_action + self.act_dim_p),
+            "old_mean": tview(self.col_mean, self.col_mean + self.act_dim_p),
+            "old_values": sc("value"),
+            "returns": sc("returns"),
+            "advantages": sc("advantages"),
+            "old_logp": sc("old_logp"),
+        }
+        if self.rnd_source:
+            out["rnd_obs"] = {"actor": actor_obs, "critic": critic_obs}[self.rnd_source]
+        return out

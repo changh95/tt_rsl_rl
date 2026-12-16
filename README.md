@@ -31,7 +31,7 @@ configuration. Environments (simulators) stay where they are (CPU or GPU).
 | 8.4 | Post-v1: Distillation (`TTDistillation`, unmodified `DistillationRunner`) | **done** (`phase-8-4-done`): 1 chip, `1×2`, `2×4` (1.7–2.4× vs CPU e2e) |
 | 8.5 | Post-v1: `RNNModel` (GRU, LSTM) with hand-written BPTT on device | **done** (`phase-8-5-done`): 1 chip, `1×2`, `2×4` (6.2–6.8× vs CPU at 4096 envs) |
 | 0-b | Per-host device isolation + Host A (Desktop RTX 5090 + Blackhole p150a) bring-up | **done on Host A** (`phase-0b-done`): `ttnn 0.81.1` verified on KMD 2.12 / FW 19.15; Host B (QuietBox2) pending |
-| Perf | Quick-win fp32 optimizations (fused activation bwd, 5-op in-place Adam, lazy policy proxy, pre-sliced mini-batches, RNN `W_ih` hoisting) | **done** (merged to `main`): **1.17–1.27×** speedup on p150a with zero tolerance changes |
+| Perf | Quick-win + v2 optimizations (Split-K `dW`, `core_grid`, traced `process_env_step` & `update.prep`, collapsed `PPOLosses`, opt-in `bfloat16` + `device_rng`, ADR-0008) | **done** (merged to `main`): **1.32–1.61×** exact fp32 and **2.14–2.72×** opt-in bf16 on p150a (**710k steps/s** on 1 chip) |
 | 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): 329 device + 23 trace + 482 host tests green, `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
 | 8.7 | Post-v1: `SAC` | planned (upstream `rsl_rl` bump approved for Phase 8.7) |
 
@@ -39,14 +39,14 @@ configuration. Environments (simulators) stay where they are (CPU or GPU).
 
 All numbers preserve full fp32 parity (`docs/porting/TOLERANCES.md`) and traced == eager bit-identity. Full breakdowns and unfavorable small-batch regimes are in [`docs/porting/PERF.md`](docs/porting/PERF.md).
 
-| `num_envs` | `hidden` | Upstream CPU (32T) | RTX 5090 (fp32 / TF32 / bf16) | Galaxy 8-chip (`2×4`) | Desktop p150a (baseline) | **Desktop p150a (opt fp32)** | p150a opt speedup |
+| `num_envs` | `hidden` | Upstream CPU (32T) | RTX 5090 (fp32 / TF32 / bf16) | Galaxy 8-chip (`2×4`) | p150a baseline | **p150a v2 fp32 (exact)** | **p150a v2 bf16+dev_rng** |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 4,096 | `[512, 256, 128]` | 3,264 ms | 84 / 69 / 66 ms | 224 ms | 440 ms | **353 ms** (279k steps/s) | **1.25×** |
-| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 243 / 184 / 117 ms | 408 ms | 876 ms | **706 ms** (139k steps/s) | **1.24×** |
-| 16,384 | `[512, 256, 128]` | 19,986 ms | 202 / 167 / 109 ms | 409 ms | 1,552 ms | **1,222 ms** (322k steps/s) | **1.27×** |
-| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 837 / 608 / 354 ms | 757 ms | 3,805 ms | **3,199 ms** (123k steps/s) | **1.19×** |
-| 65,536 | `[512, 256, 128]` | 73,224 ms | 697 / 576 / 352 ms | **1,068 ms** (1.47M steps/s) | 6,021 ms | **4,819 ms** (326k steps/s) | **1.25×** |
-| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 3,177 / 2,243 / 1,278 ms | **2,376 ms** (100× vs CPU) | 15,752 ms | **13,463 ms** (117k steps/s) | **1.17×** |
+| 4,096 | `[512, 256, 128]` | 3,264 ms | 84 / 69 / 66 ms | 224 ms | 440 ms | **288 ms** (341k/s, **1.53×**) | **183 ms** (536k/s, **2.40×**) |
+| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 243 / 184 / 117 ms | 408 ms | 876 ms | **665 ms** (148k/s, **1.32×**) | **409 ms** (241k/s, **2.14×**) |
+| 16,384 | `[512, 256, 128]` | 19,986 ms | 202 / 167 / 109 ms | 409 ms | 1,552 ms | **971 ms** (405k/s, **1.60×**) | **590 ms** (666k/s, **2.63×**) |
+| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 837 / 608 / 354 ms | 757 ms | 3,805 ms | **2,809 ms** (140k/s, **1.35×**) | **1,401 ms** (281k/s, **2.72×**) |
+| 65,536 | `[512, 256, 128]` | 73,224 ms | 697 / 576 / 352 ms | **1,068 ms** (1.47M/s) | 6,021 ms | **3,729 ms** (422k/s, **1.61×**) | **2,215 ms** (**710k/s, 2.72×**) |
+| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 3,177 / 2,243 / 1,278 ms | **2,376 ms** (100× CPU) | 15,752 ms | **11,531 ms** (136k/s, **1.37×**) | **5,880 ms** (267k/s, **2.68×**) |
 
 ## Live Isaac Lab `v3.0.0` integration (RTX 5090 Newton ↔ Blackhole p150a over ZeroMQ `ipc://`)
 

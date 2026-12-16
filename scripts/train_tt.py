@@ -62,6 +62,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=4, help="torch threads for the host-side work (env, noise, permutation)")
     ap.add_argument("--trace", action="store_true", help="use the traced path (Phase 5: act step and mini-batch step captured once and replayed)")
     ap.add_argument("--fidelity", default="HiFi4", help="matmul/reduction math fidelity; anything but HiFi4 is a Phase 5 precision experiment")
+    ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32", help="working activation/matmul dtype (float32 default; bfloat16 opt-in mixed precision)")
+    ap.add_argument("--device-rng", action="store_true", help="sample action noise on device instead of host torch.randn (performance mode)")
     ap.add_argument("--mesh", default="1x1", help="mesh shape RxC of the chips of this job (Phase 6 data parallel): 1x1, 1x2, 2x4")
     ap.add_argument("--distribution", default="GaussianDistribution", help='action distribution of the actor, e.g. "HeteroscedasticGaussianDistribution" (Phase 8.1)')
     ap.add_argument("--std-type", default="scalar", choices=("scalar", "log"))
@@ -78,7 +80,10 @@ def main() -> None:
     args.envs = args.envs or (["cartpole_po"] if args.rnn else ["cartpole_img"] if args.cnn else list(ENV_NAMES))
     rows, cols = (int(v) for v in args.mesh.split("x"))
     chips = rows * cols
-    tt_cfg = {"trace": args.trace, "math_fidelity": args.fidelity, "mesh_shape": [rows, cols], **({"replica_check_interval": 10} if chips > 1 else {})}
+    tt_cfg = {
+        "trace": args.trace, "math_fidelity": args.fidelity, "dtype": args.dtype, "device_rng": args.device_rng,
+        "mesh_shape": [rows, cols], **({"replica_check_interval": 10} if chips > 1 else {}),
+    }
 
     global TT_LABEL
     TT_LABEL = "1 chip" if chips == 1 else f"{chips} chips ({args.mesh})"
@@ -86,7 +91,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     host_tag = os.environ.get("TT_HOST_NAME", "blackhole")
     summary: dict = {
-        "backend": f"TTPPO on {'one Blackhole chip' if chips == 1 else f'a {args.mesh} mesh of {chips} Blackhole chips, data parallel'} ({host_tag}), fp32 policy, math fidelity {args.fidelity}, {'traced' if args.trace else 'eager'}, unmodified OnPolicyRunner",
+        "backend": f"TTPPO on {'one Blackhole chip' if chips == 1 else f'a {args.mesh} mesh of {chips} Blackhole chips, data parallel'} ({host_tag}), {args.dtype}, math fidelity {args.fidelity}, {'traced' if args.trace else 'eager'}, unmodified OnPolicyRunner",
         "envs": {},
     }
     t_all = time.time()

@@ -80,6 +80,8 @@ def build(
     fidelity: str = "HiFi4",
     mesh: tuple[int, int] = (1, 1),
     mixed_precision: bool = False,
+    dtype: str = "float32",
+    device_rng: bool = False,
 ):
     algorithm = {
         **REF_SPECS["tracking12"].algorithm,
@@ -94,7 +96,13 @@ def build(
     cfg["check_for_nan"] = False  # the real runner checks env tensors on the host; not part of the algorithm cost
     if backend == "tt":
         cfg["algorithm"]["class_name"] = "rsl_rl_tt.ppo:TTPPO"
-        cfg["algorithm"]["tt_cfg"] = {"mesh_shape": list(mesh), "math_fidelity": fidelity, **({"trace": True} if trace else {})}
+        cfg["algorithm"]["tt_cfg"] = {
+            "mesh_shape": list(mesh),
+            "math_fidelity": fidelity,
+            "dtype": dtype,
+            "device_rng": device_rng,
+            **({"trace": True} if trace else {}),
+        }
     return OnPolicyRunner(env, cfg, log_dir=None, device=device), env, spec
 
 
@@ -156,6 +164,8 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=16, help="torch threads (CPU backend and host-side work)")
     ap.add_argument("--mini-batches", type=int, default=None, help="override num_mini_batches (upstream default 4); the matrix at 65536 envs may need more to fit the device memory")
     ap.add_argument("--fidelity", default="HiFi4", help="TT only: math fidelity of matmuls/reductions (precision experiment when not HiFi4)")
+    ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32", help="TT only: working activation/matmul dtype (float32 default, bfloat16 opt-in)")
+    ap.add_argument("--device-rng", action="store_true", help="TT only: sample action noise on device (performance mode, BRIEF 3.5)")
     ap.add_argument("--mesh", default="1x1", help="TT only: mesh shape RxC of the chips of this job (Phase 6: 1x1, 1x2 with --chips 16,17, 2x4 with all eight); num_envs is the TOTAL over the chips")
     ap.add_argument("--tf32", action="store_true", help="CUDA only: enable TF32 matmul (Isaac Lab default)")
     ap.add_argument("--bf16-amp", action="store_true", help="CUDA only: enable upstream PPO use_mixed_precision=True (bf16 autocast)")
@@ -173,15 +183,15 @@ def main() -> None:
             Path(args.out).write_text(json.dumps(res, indent=2))
         return
     mesh = tuple(int(v) for v in args.mesh.split("x"))
-    runner, env, spec = build(args.backend, args.envs, args.hidden, args.steps, args.trace, args.mini_batches, args.fidelity, mesh, mixed_precision=args.bf16_amp)
+    runner, env, spec = build(args.backend, args.envs, args.hidden, args.steps, args.trace, args.mini_batches, args.fidelity, mesh, mixed_precision=args.bf16_amp, dtype=args.dtype, device_rng=args.device_rng)
     if args.backend == "tt" and args.profile:
         runner.alg.timer.enabled = True
-    print(f"backend={args.backend} envs={args.envs} hidden={args.hidden} steps={args.steps} trace={args.trace} profile={args.profile} mini_batches={args.mini_batches or 4}", flush=True)
+    print(f"backend={args.backend} envs={args.envs} hidden={args.hidden} steps={args.steps} trace={args.trace} profile={args.profile} mini_batches={args.mini_batches or 4} dtype={args.dtype} device_rng={args.device_rng}", flush=True)
     res = run_iterations(runner.alg, env, spec, args.iters, args.warmup)
     res.update({
         "backend": args.backend, "num_envs": args.envs, "hidden": args.hidden, "num_steps": args.steps,
         "trace": args.trace, "profile": args.profile, "mini_batches": args.mini_batches or 4,
-        "fidelity": args.fidelity, "mesh": args.mesh, "chips": mesh[0] * mesh[1],
+        "fidelity": args.fidelity, "dtype": args.dtype, "device_rng": args.device_rng, "mesh": args.mesh, "chips": mesh[0] * mesh[1],
         **({"tf32": bool(args.tf32), "bf16_amp": bool(args.bf16_amp), "gpu_name": torch.cuda.get_device_name(0)} if args.backend == "cuda" else {}),
     })
     if args.backend == "tt":

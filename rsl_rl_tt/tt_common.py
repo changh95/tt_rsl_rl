@@ -74,17 +74,108 @@ class TTContext:
     compute_cfg: Any
     host_ops: HostOpCounter = field(default_factory=HostOpCounter)
     mesh_shape: tuple[int, int] = (1, 1)  # (rows, cols) of the mesh: the cross-chip sums gather along each axis of size > 1
+    core_grid: Any = None  # full compute CoreGrid of one chip (e.g. 11x10 on p150a, 12x10 on Galaxy)
+    n_cores: int = 110
+    dtype: Any = None  # working activation/matmul dtype (ttnn.float32 by default; ttnn.bfloat16 when opt-in bf16 is enabled)
+    compute_cfg_fp32: Any = None  # fp32 HiFi4 compute config always kept for reductions / losses / master updates
 
     @classmethod
-    def create(cls, mesh: Any, math_fidelity: str = "HiFi4", mesh_shape: tuple[int, int] | None = None) -> TTContext:
-        """`math_fidelity` ("HiFi4" = the fp32 policy of BRIEF 3.4 / TOLERANCES.md; "HiFi3", "HiFi2", "LoFi" only for the Phase 5 precision experiments).
+    def create(cls, mesh: Any, math_fidelity: str = "HiFi4", mesh_shape: tuple[int, int] | None = None, dtype: str = "float32") -> TTContext:
+        """`math_fidelity` ("HiFi4" = the fp32 policy of BRIEF 3.4 / TOLERANCES.md; "HiFi3", "HiFi2", "LoFi" only for precision experiments).
+        `dtype`: "float32" (default, full v1 parity) or "bfloat16" (opt-in mixed precision: bf16 activations/matmuls/table with fp32 master weights, Adam, normalizers, GAE & losses).
         `mesh_shape` defaults to a single row of all chips."""
         import ttnn
 
+        if dtype not in ("float32", "bfloat16"):
+            raise ValueError(f"unsupported tt_cfg dtype {dtype!r} (expected 'float32' or 'bfloat16')")
         fidelity = getattr(ttnn.MathFidelity, math_fidelity)
         cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
+        cfg_fp32 = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
         n = mesh.get_num_devices()
-        return cls(ttnn=ttnn, mesh=mesh, n_chips=n, compute_cfg=cfg, mesh_shape=tuple(mesh_shape) if mesh_shape else (1, n))
+        g = mesh.compute_with_storage_grid_size()
+        cg = ttnn.CoreGrid(y=g.y, x=g.x)
+        dt = ttnn.float32 if dtype == "float32" else ttnn.bfloat16
+        return cls(
+            ttnn=ttnn, mesh=mesh, n_chips=n, compute_cfg=cfg, mesh_shape=tuple(mesh_shape) if mesh_shape else (1, n),
+            core_grid=cg, n_cores=int(g.x * g.y), dtype=dt, compute_cfg_fp32=cfg_fp32,
+        )
+
+    @property
+    def is_bf16(self) -> bool:
+        return self.dtype == self.ttnn.bfloat16
+
+    def _split_k(self, rows: int, in_p: int, out_p: int, bf16: bool) -> int:
+        """Choose Split-K factor S for `X^T @ G` ([rows, in_p]^T @ [rows, out_p] -> [in_p, out_p]) so all Tensix cores stay busy without L1 overflow."""
+        k_tiles = rows // TILE
+        out_tiles = (in_p // TILE) * (out_p // TILE)
+        if out_tiles >= 512 or k_tiles < 16:
+            return 1
+        if not bf16 and rows <= 32768 and out_tiles >= 128:
+            return 1  # at 24k rows x [512x256] fp32, S=1 + core_grid beats split-K sum overhead
+        max_total_tiles = 8192 if bf16 else 4096
+        s_cap = min(64, max(1, max_total_tiles // max(out_tiles, 1)))
+        # When out_tiles is very small (e.g. [128x32] = 4 tiles) and k_tiles is huge (393k = 12288 tiles), S=1 + core_grid overflows L1 dataflow buffers; force split-K.
+        s_min = 16 if (not bf16 and out_tiles <= 8 and k_tiles >= 2048) else 1
+        best = 1
+        for s in (64, 48, 32, 24, 16, 12, 8):
+            if s <= max(s_cap, s_min) and k_tiles % s == 0 and (k_tiles // s) >= 8:
+                best = s
+                break
+        if best == 1 and s_min > 1:
+            for s in range(min(64, k_tiles // 8), 1, -1):
+                if k_tiles % s == 0:
+                    return s
+        return best
+
+    def matmul_dw(self, x_in: Any, g: Any) -> Any:
+        """Optimized weight gradient `X^T @ G` ([rows, in_p]^T @ [rows, out_p]) using Split-K + full compute core_grid (2-7x faster in fp32, 3-11x in bf16; identical precision)."""
+        ttnn = self.ttnn
+        rows, in_p = int(x_in.shape[0]), int(x_in.shape[1])
+        out_p = int(g.shape[1])
+        bf16 = x_in.dtype == ttnn.bfloat16
+        S = self._split_k(rows, in_p, out_p, bf16)
+        cfg = self.compute_cfg
+        cg = self.core_grid
+        if S > 1:
+            r_s = rows // S
+            xr = ttnn.reshape(x_in, (S, r_s, in_p))
+            gr = ttnn.reshape(g, (S, r_s, out_p))
+            partial = ttnn.matmul(xr, gr, transpose_a=True, compute_kernel_config=cfg, core_grid=cg)
+            out = ttnn.sum(partial, dim=0, compute_kernel_config=self.compute_cfg_fp32)
+        else:
+            out_tiles = (in_p // TILE) * (out_p // TILE)
+            use_cg = cg is not None and not (not bf16 and out_tiles <= 8 and rows >= 65536)
+            kw = {"core_grid": cg} if use_cg else {}
+            out = ttnn.matmul(x_in, g, transpose_a=True, compute_kernel_config=cfg, **kw)
+        if bf16:
+            out = ttnn.typecast(out, ttnn.float32)
+        return out
+
+    def linear_fwd(self, x: Any, w: Any, b: Any, *, activation: str | None = None, memory_config: Any = None) -> Any:
+        """Optimized `x @ w + b` with fused relu/tanh and full core_grid on large fp32 layers."""
+        ttnn = self.ttnn
+        rows, k = int(x.shape[0]), int(x.shape[1])
+        n = int(w.shape[1])
+        kw: dict[str, Any] = {"bias": b, "compute_kernel_config": self.compute_cfg}
+        if activation in ("relu", "tanh"):
+            kw["activation"] = activation
+        if memory_config is not None:
+            kw["memory_config"] = memory_config
+        if x.dtype == ttnn.float32 and k >= 1024 and n >= 1024 and rows >= 65536 and self.core_grid is not None:
+            kw["core_grid"] = self.core_grid
+        return ttnn.linear(x, w, **kw)
+
+    def matmul_dx(self, g: Any, w: Any, *, memory_config: Any = None) -> Any:
+        """Optimized input gradient `g @ w^T` with full core_grid on large fp32 layers."""
+        ttnn = self.ttnn
+        rows, out_p = int(g.shape[0]), int(g.shape[1])
+        in_p = int(w.shape[0])
+        kw: dict[str, Any] = {"transpose_b": True, "compute_kernel_config": self.compute_cfg}
+        if memory_config is not None:
+            kw["memory_config"] = memory_config
+        if g.dtype == ttnn.float32 and in_p >= 1024 and out_p >= 1024 and rows >= 65536 and self.core_grid is not None:
+            kw["core_grid"] = self.core_grid
+        return ttnn.matmul(g, w, **kw)
 
     # -- cross-chip arithmetic (ADR-0004 amendment A-1) --------------------------------------------------------------------------
     def sum_over_chips(self, t: Any, scale: float | None = None) -> Any:
@@ -191,6 +282,17 @@ class TTContext:
         self.host_ops.count(op, host_idx.numel() * 4)
         mapper = ttnn.ShardTensorToMesh(self.mesh, dim=1) if self.n_chips > 1 else ttnn.ReplicateTensorToMesh(self.mesh)
         return ttnn.from_torch(host_idx.to(torch.int64).reshape(1, -1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+
+    def upload_index_into(self, current: Any, host_idx: torch.Tensor, *, op: str) -> Any:
+        """Write a UINT32 ROW_MAJOR [1, N] permutation into persistent device buffer `current` in place (for traced shuffle)."""
+        if current is None:
+            return self.upload_index(host_idx, op=op)
+        ttnn = self.ttnn
+        assert host_idx.dim() == 1 and host_idx.numel() % (self.n_chips * TILE) == 0, host_idx.shape
+        self.host_ops.count(op, host_idx.numel() * 4)
+        mapper = ttnn.ShardTensorToMesh(self.mesh, dim=1) if self.n_chips > 1 else ttnn.ReplicateTensorToMesh(self.mesh)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(host_idx.to(torch.int64).reshape(1, -1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper), current)
+        return current
 
     def per_chip(self, dev: Any, *, op: str = "H-6") -> torch.Tensor:
         """Download EVERY chip's copy of a (replicated or sharded) tensor as [n_chips, ...] float32 (tests and the replica consistency check, H-6)."""

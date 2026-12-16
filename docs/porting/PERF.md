@@ -90,6 +90,29 @@ Gap analysis (hardware DRAM bandwidth ratio: RTX 5090 1,792 GB/s GDDR7 vs Blackh
 * On large MLPs in fp32 (`[1024, 1024, 512]`), p150a is already **2.9-4.2x** of RTX 5090 fp32 — close to the 3.5x DRAM bandwidth ratio.
 * On narrower MLPs (`[512, 256, 128]`) and against `bf16 AMP`, the gap widens to **6.0-13.7x** due to: (1) unfused `ttnn.linear` + `ttnn.elu` forward DRAM roundtrips, (2) low core utilization in `dW = X^T @ G` matmuls (tiny M x N output tiles over huge K = 24k..393k without split-K), (3) DRAM-interleaved activations instead of Blackhole's 165 MB on-chip L1 SRAM (`110 cores x 1.5 MB`), (4) fp32 activation/table bandwidth vs opt-in `bf16` (2x narrower + 1-piece `ttnn.embedding` shuffle instead of 3-bf16 split), and (5) untraced `process_env_step` + eager `shuffle`. Both fp32 and opt-in `bf16` levers are scheduled next.
 
+## 2d. Perf-v2 optimizations on Desktop p150a: BOTH fp32 (exact) and opt-in `bfloat16` (ADR-0008, 2026-12-16)
+
+Conquered five concrete bottlenecks (`tt/perf-v2`, raw data `docs/porting/measurements/desktop_p150a_v2_*.json`):
+1. **Split-K + full `core_grid` weight-gradient matmul (`TTContext.matmul_dw`)**: reshapes `[K, in] -> [S, K/S, in]` + batched `matmul(transpose_a=True, core_grid=grid)` + `sum(dim=0)` so all 110 Tensix cores stay active on narrow layers (`2.0-7.0x` faster in exact fp32, `2.7-11.5x` in bf16; identical precision). Also passes `core_grid` on `[1024->1024]` fp32 forward/dX (`1.52x` faster) and fuses `relu`/`tanh` into `ttnn.linear` (`1.23-1.25x`).
+2. **Traced `process_env_step` + traced `update.prep` (`pack_table + shuffle + split`)**: ROW_MAJOR step scalar upload (no host tilize) + per-step trace writing directly into preallocated storage slots; persistent `uint32` permutation buffer (`upload_index_into`) + single trace covering `pack_table`, `shuffle`, and mini-batch `split_slice`; persistent normalizer `_rate` scalar.
+3. **Exact `PPOLosses` algebraic collapse**: eliminates `neg_adv` via `input_tensor_a_activations=[NEG]` and collapses the 15-op clipped value loss backward to 6 mathematically identical ops (fusing `t2 = (v_clipped - returns)^2` and using `max(0.5*(gt + ge), |delta| <= clip)`).
+4. **Opt-in `bfloat16` mixed precision (`tt_cfg["dtype"] = "bfloat16"`, ADR-0008)**: bf16 hidden layers + shadow weights + bf16 normalizer forward + hybrid `[obs_bf16 | 2-bf16-split(tail_fp32)]` shuffle while keeping fp32 master weights, Adam moments, normalizer updates, GAE, losses, and checkpoints.
+5. **Opt-in on-device RNG (`tt_cfg["device_rng"] = True`)**: `ttnn.randn` into persistent `act.noise` outside the act trace (`0.47 -> 0.04 ms` at 4096 envs, `8.65 -> 0.07 ms` at 65536 envs).
+
+*(Measured lesson on L1 SRAM: placing `memory_config=L1_MEMORY_CONFIG` on `ttnn.linear` outputs at `rows=4096, out=1024` forced TTNN onto a slow non-multicast kernel, regressing `act` 69 -> 199 ms; keeping DRAM-interleaved linear outputs avoided the regression and dropped `4096 x [512,256,128]` bf16 from 235 -> 183 ms and `[1024,1024,512]` bf16 from 771 -> 409 ms.)*
+
+| num_envs | hidden | 0-b base | QW fp32 | **v2 fp32 (exact)** | **v2 bf16 (parity rng)** | **v2 bf16 + dev_rng** | speedup vs 0-b (fp32 / bf16) | RTX 5090 (fp32 / TF32 / bf16) | gap vs 5090 (bf16 vs bf16 / fp32) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | [512, 256, 128] | 440 ms | 353 ms | **288 ms** (341k/s) | **190 ms** (516k/s) | **183 ms** (**536k/s**) | **1.53x / 2.40x** | 84 / 69 / 66 ms | **2.78x** / **2.18x** |
+| 4096 | [1024, 1024, 512] | 876 ms | 706 ms | **665 ms** (148k/s) | **415 ms** (237k/s) | **409 ms** (**241k/s**) | **1.32x / 2.14x** | 243 / 184 / 117 ms | **3.48x** / **1.68x** |
+| 16384 | [512, 256, 128] | 1552 ms | 1222 ms | **971 ms** (405k/s) | **611 ms** (644k/s) | **590 ms** (**666k/s**) | **1.60x / 2.63x** | 202 / 167 / 109 ms | **5.42x** / **2.92x** |
+| 16384 | [1024, 1024, 512] | 3805 ms | 3199 ms | **2809 ms** (140k/s) | **1423 ms** (276k/s) | **1401 ms** (**281k/s**) | **1.35x / 2.72x** | 837 / 608 / 354 ms | **3.96x** / **1.67x** |
+| 65536 | [512, 256, 128] | 6021 ms | 4819 ms | **3729 ms** (422k/s) | **2314 ms** (680k/s) | **2215 ms** (**710k/s**) | **1.61x / 2.72x** | 697 / 576 / 352 ms | **6.29x** / **3.18x** |
+| 65536 | [1024, 1024, 512] | 15752 ms | 13463 ms | **11531 ms** (136k/s) | **5947 ms** (264k/s) | **5880 ms** (**267k/s**) | **1.37x / 2.68x** | 3177 / 2243 / 1278 ms | **4.60x** / **1.85x** |
+
+* **Verification:** full fp32 Phase 8 single-chip verification chain passed unchanged (**329 device + 23 trace across all 7 suites + 484 host tests**, zero tolerance changes); `tests/tt/test_tt_bf16.py` (4/4: bf16 traced == eager bit for bit, upstream checkpoint reload, `device_rng`).
+* **End-to-end 3-seed learning parity in bf16 traced mode (`docs/porting/tt_runs_bf16/` vs golden CPU):** cartpole **500.0** vs 500.0 (6.4 s/run vs 20 s CPU = 3.1x), pendulum **-151.2** vs -152.1 +- 2.4 (14.8 s vs 50 s = 3.4x), tracking12 **191.9** vs 190.7 +- 1.4 (34.0 s vs 230 s = **6.8x**) — all PASS.
+
 ## 3. What the trace buys
 
 Eager TT (same code, `trace` off) vs traced, 4096 envs: [512, 256, 128]: 833 -> 447 ms (**1.87x**; update 715 -> 332, act 91 -> 79); [1024, 1024, 512]: 901 -> 913 ms (**1.0x**).

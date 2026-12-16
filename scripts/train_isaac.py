@@ -39,6 +39,8 @@ def main() -> None:
     ap.add_argument("--iterations", type=int, default=None, help="learning iterations (default: max_iterations of the agent configuration)")
     ap.add_argument("--mesh", default="1x1", help="mesh shape RxC of the chips of this job: 1x1, 1x2 (--chips 16,17), 2x4 (all eight)")
     ap.add_argument("--no-trace", action="store_true", help="eager path instead of the traced one (debugging)")
+    ap.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32", help="TT working activation/matmul dtype (float32 default, bfloat16 opt-in)")
+    ap.add_argument("--device-rng", action="store_true", help="sample action noise on device (performance mode)")
     ap.add_argument("--log-dir", default=None, help="run directory (default logs/isaac/<timestamp>)")
     ap.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for the environment server's reply before reporting a hang")
     ap.add_argument("--threads", type=int, default=4, help="torch threads for the host-side work")
@@ -54,7 +56,8 @@ def main() -> None:
     if base is None:
         raise SystemExit("the server did not send an agent configuration and --agent-cfg was not given")
     rows, cols = (int(v) for v in args.mesh.split("x"))
-    cfg = tt_agent_cfg(base, mesh_shape=(rows, cols), trace=not args.no_trace)
+    extra_tt = {"dtype": args.dtype, "device_rng": args.device_rng} if (args.dtype != "float32" or args.device_rng) else None
+    cfg = tt_agent_cfg(base, mesh_shape=(rows, cols), trace=not args.no_trace, extra_tt_cfg=extra_tt)
     if args.seed is not None:
         cfg["seed"] = args.seed
     torch.manual_seed(int(cfg.get("seed", 0)))
