@@ -41,6 +41,7 @@ class TTEmpiricalNormalization:
         self.until = mirror.until
         self.count = 0  # host bookkeeping of the sample count (a Python int, exactly like upstream's long); never a tensor op
         self.training = True
+        self._rate = ctx.upload_scalar(1.0, op="H-8")  # persistent rate tensor (avoids post-capture allocation; T-15)
         self.sync_from_torch()
 
     # -- state ------------------------------------------------------------------------------------------------------------
@@ -69,10 +70,15 @@ class TTEmpiricalNormalization:
         self._std = ctx.put(getattr(self, "_std", None), ttnn.sqrt(self._var))
         self._std_eps = ctx.put(getattr(self, "_std_eps", None), ttnn.add(self._std, self.eps, **_acc(ttnn)))  # (std + eps)
         self._inv_std_eps = ctx.put(getattr(self, "_inv_std_eps", None), ttnn.reciprocal(self._std_eps))
+        if ctx.is_bf16:
+            self._mean_bf16 = ctx.put(getattr(self, "_mean_bf16", None), ttnn.typecast(self._mean, ttnn.bfloat16))
+            self._inv_std_eps_bf16 = ctx.put(getattr(self, "_inv_std_eps_bf16", None), ttnn.typecast(self._inv_std_eps, ttnn.bfloat16))
 
     # -- compute ----------------------------------------------------------------------------------------------------------
     def forward(self, x: Any) -> Any:
         ttnn = self.ctx.ttnn
+        if self.ctx.is_bf16 and x.dtype == ttnn.bfloat16:
+            return ttnn.multiply(ttnn.subtract(x, self._mean_bf16), self._inv_std_eps_bf16)
         return ttnn.multiply(ttnn.subtract(x, self._mean, **_acc(ttnn)), self._inv_std_eps, **_acc(ttnn))
 
     def update(self, x: Any, rows: int) -> None:
@@ -88,8 +94,10 @@ class TTEmpiricalNormalization:
             return
         total = rows * ctx.n_chips
         self.count += total
-        rate = ctx.upload_scalar(total / self.count, op="H-8")  # a device tensor, so a trace does not freeze it
-        cfg = ctx.compute_cfg
+        rate = ctx.upload_scalar_into(self._rate, total / self.count, op="H-8")  # persistent device tensor, trace-safe
+        cfg = ctx.compute_cfg_fp32
+        if x.dtype != ttnn.float32:
+            x = ttnn.typecast(x, ttnn.float32)
         mean_x = ttnn.mean(x, dim=0, keepdim=True, compute_kernel_config=cfg)
         centered = ttnn.subtract(x, mean_x, **_acc(ttnn))
         var_x = ttnn.mean(ttnn.square(centered), dim=0, keepdim=True, compute_kernel_config=cfg)  # two-pass variance (ttnn.var is 2e-4 off)
@@ -158,6 +166,15 @@ class TTLinear:
             w = self.weight_to_host(self.mirror.weight.detach())
         self.w = self.ctx.upload_into(getattr(self, "w", None), w, op="H-6")
         self.b = self.ctx.upload_into(getattr(self, "b", None), b, op="H-6")
+        self.refresh_bf16()
+
+    def refresh_bf16(self) -> None:
+        """Refresh persistent bf16 shadow weights from fp32 master parameters (no-op in fp32 mode)."""
+        if not self.ctx.is_bf16:
+            return
+        ttnn = self.ctx.ttnn
+        self.w_bf16 = self.ctx.put(getattr(self, "w_bf16", None), ttnn.typecast(self.w, ttnn.bfloat16))
+        self.b_bf16 = self.ctx.put(getattr(self, "b_bf16", None), ttnn.typecast(self.b, ttnn.bfloat16))
 
     def sync_to_torch(self) -> None:
         w = self.ctx.download(self.w, op="H-6", batch_sharded=False)
@@ -166,8 +183,10 @@ class TTLinear:
         self.mirror.weight.data.copy_(w_t)
         self.mirror.bias.data.copy_(b_t)
 
-    def forward(self, x: Any) -> Any:
-        return self.ctx.ttnn.linear(x, self.w, bias=self.b, compute_kernel_config=self.ctx.compute_cfg)
+    def forward(self, x: Any, *, activation: str | None = None, memory_config: Any = None) -> Any:
+        w = self.w_bf16 if (self.ctx.is_bf16 and x.dtype == self.ctx.ttnn.bfloat16) else self.w
+        b = self.b_bf16 if (self.ctx.is_bf16 and x.dtype == self.ctx.ttnn.bfloat16) else self.b
+        return self.ctx.linear_fwd(x, w, b, activation=activation, memory_config=memory_config)
 
 
 class TTMLP:
@@ -199,35 +218,40 @@ class TTMLP:
         self.out_features = self.layers[-1].out_features
 
     def forward(self, x: Any) -> Any:
-        ttnn = self.ctx.ttnn
+        ctx = self.ctx
+        ttnn = ctx.ttnn
+        if ctx.is_bf16 and x.dtype != ttnn.bfloat16:
+            x = ttnn.typecast(x, ttnn.bfloat16)
         for layer, act in zip(self.layers, self.acts):
-            x = layer.forward(x)
-            if act == "elu":
-                x = ttnn.elu(x, alpha=1.0)
-            elif act == "relu":
-                x = ttnn.relu(x)
-            elif act == "tanh":
-                x = ttnn.tanh(x)
+            if act in ("relu", "tanh"):
+                x = layer.forward(x, activation=act)
+            elif act == "elu":
+                x = ttnn.elu(layer.forward(x), alpha=1.0)
+            else:
+                x = layer.forward(x)
+        if ctx.is_bf16 and x.dtype != ttnn.float32:
+            x = ttnn.typecast(x, ttnn.float32)
         return x
 
     def forward_train(self, x: Any) -> tuple[Any, list]:
         """Forward pass that keeps what the backward pass needs: per layer (input, activation output).
         All supported activations (ELU alpha=1, ReLU, tanh, identity) differentiate from `a` alone, so pre-activation `z` is not retained."""
-        ttnn = self.ctx.ttnn
+        ctx = self.ctx
+        ttnn = ctx.ttnn
+        if ctx.is_bf16 and x.dtype != ttnn.bfloat16:
+            x = ttnn.typecast(x, ttnn.bfloat16)
         cache = []
         for layer, act in zip(self.layers, self.acts):
-            z = layer.forward(x)
-            if act == "elu":
-                a = ttnn.elu(z, alpha=1.0)
-            elif act == "relu":
-                a = ttnn.relu(z)
-            elif act == "tanh":
-                a = ttnn.tanh(z)
+            if act in ("relu", "tanh"):
+                a = layer.forward(x, activation=act)
+            elif act == "elu":
+                a = ttnn.elu(layer.forward(x), alpha=1.0)
             else:
-                a = z
+                a = layer.forward(x)
             cache.append((x, a))
             x = a
-        return x, cache
+        out = ttnn.typecast(x, ttnn.float32) if (ctx.is_bf16 and x.dtype != ttnn.float32) else x
+        return out, cache
 
     def backward(self, cache: list, grad_out: Any, input_grad: bool = False) -> Any:
         """Hand-written VJP of the Linear + activation stack: returns [(dW [in_p, out_p], db [1, out_p])] per layer (with `input_grad`: that list and d loss / d input as a pair).
@@ -236,13 +260,14 @@ class TTMLP:
         caller), and padded weight rows are zero (so no gradient leaks into padded hidden units)."""
         ctx = self.ctx
         ttnn = ctx.ttnn
-        cfg = ctx.compute_cfg
+        cfg_sum = ctx.compute_cfg_fp32
         U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         grads: list = [None] * len(self.layers)
-        g = grad_out
+        g = ttnn.typecast(grad_out, ttnn.bfloat16) if (ctx.is_bf16 and grad_out.dtype != ttnn.bfloat16) else grad_out
         for i in reversed(range(len(self.layers))):
             x_in, a = cache[i]
             act = self.acts[i]
+            layer = self.layers[i]
             if act == "elu":
                 # For ELU(alpha=1): a >= -1 always so a + 1 >= 0, and d elu(z)/dz = min(a + 1, 1) = relu_max(a + 1, 1).
                 # Fused directly into the multiply (~2.5x faster than g * exp(min(z, 0)), identical fp32 error, no z cache).
@@ -251,11 +276,16 @@ class TTMLP:
                 g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.SQUARE), U(UT.NEG), U(UT.ADD_UNARY_SFPU, 1.0)])
             elif act == "relu":
                 g = ttnn.multiply(g, a, input_tensor_b_activations=[U(UT.GTZ)])
-            dw = ttnn.matmul(x_in, g, transpose_a=True, compute_kernel_config=cfg)
-            db = ttnn.sum(g, dim=0, keepdim=True, compute_kernel_config=cfg)
+            dw = ctx.matmul_dw(x_in, g)
+            db = ttnn.sum(g, dim=0, keepdim=True, compute_kernel_config=cfg_sum)
+            if db.dtype != ttnn.float32:
+                db = ttnn.typecast(db, ttnn.float32)
             grads[i] = (dw, db)
             if i > 0 or input_grad:
-                g = ttnn.matmul(g, self.layers[i].w, transpose_b=True, compute_kernel_config=cfg)
+                w = layer.w_bf16 if (ctx.is_bf16 and g.dtype == ttnn.bfloat16) else layer.w
+                g = ctx.matmul_dx(g, w)
+        if input_grad and ctx.is_bf16 and g.dtype != ttnn.float32:
+            g = ttnn.typecast(g, ttnn.float32)
         return (grads, g) if input_grad else grads
 
     def parameters(self) -> list:
@@ -267,6 +297,7 @@ class TTMLP:
         ctx = self.ctx
         for k, layer in enumerate(self.layers):
             layer.w, layer.b = ctx.put(layer.w, values[2 * k]), ctx.put(layer.b, values[2 * k + 1])
+            layer.refresh_bf16()
 
     def sync_from_torch(self) -> None:
         for layer in self.layers:

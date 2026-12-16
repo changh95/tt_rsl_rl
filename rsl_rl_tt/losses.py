@@ -34,16 +34,16 @@ class PPOLosses:
         Returns {"logp", "surrogate_loss" [1,1], "d_mean" [rows, A_p], "d_param" [1, A_p] or None, "d_raw" [rows, A_p] or None}; `d_raw` is the gradient w.r.t. the
         raw output of the std head (heteroscedastic only), to be concatenated with `d_mean` for the output layer."""
         ttnn = self.ctx.ttnn
-        cfg = self.ctx.compute_cfg
+        cfg = self.ctx.compute_cfg_fp32
         U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         diff = ttnn.subtract(actions, mean)
         diff_sq = ttnn.square(diff)
         logp = dist.log_prob_from_diff_sq(diff_sq)
         ratio = ttnn.subtract(logp, old_logp, activations=[U(UT.EXP)])
-        neg_adv = ttnn.neg(adv)
-        s1 = ttnn.multiply(neg_adv, ratio)
+        neg_a = [U(UT.NEG)]
+        s1 = ttnn.multiply(adv, ratio, input_tensor_a_activations=neg_a)
         lo, hi = 1.0 - self.clip, 1.0 + self.clip
-        s2 = ttnn.multiply(neg_adv, ttnn.clamp(ratio, min=lo, max=hi))
+        s2 = ttnn.multiply(adv, ttnn.clamp(ratio, min=lo, max=hi), input_tensor_a_activations=neg_a)
         surrogate_loss = self._mean_rows(ttnn.maximum(s1, s2))
         # d max(s1, s2) / d ratio = -adv * gate, gate = 1 where the unclipped branch wins or the ratio is inside [lo, hi] (tie -> both branches), else 0
         inside = ttnn.multiply(ttnn.ge(ratio, lo), ttnn.le(ratio, hi))
@@ -67,23 +67,22 @@ class PPOLosses:
     def critic(self, value: Any, old_value: Any, returns: Any, rows: int) -> dict:
         """Value loss and its gradient w.r.t. the critic output column: {"value_loss" [1,1], "d_value" [rows, 1] (already x c_v / rows)}."""
         ttnn = self.ctx.ttnn
+        U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
         scale = 2.0 * self.c_v / rows
         err = ttnn.subtract(value, returns)
         t1 = ttnn.square(err)
         if self.clipped_value:
             delta = ttnn.subtract(value, old_value)
             v_clipped = ttnn.add(old_value, ttnn.clamp(delta, min=-self.clip, max=self.clip))
-            err_c = ttnn.subtract(v_clipped, returns)
-            t2 = ttnn.square(err_c)
+            t2 = ttnn.subtract(v_clipped, returns, activations=[U(UT.SQUARE)])
             value_loss = self._mean_rows(ttnn.maximum(t1, t2))
-            # torch.max backward: gradient to the larger branch, 50/50 on a tie; the clipped branch only passes it inside the clamp range
-            gt1, gt2 = ttnn.gt(t1, t2), ttnn.gt(t2, t1)
-            tie = ttnn.eq(t1, t2)
-            w1 = ttnn.add(gt1, ttnn.multiply(tie, 0.5))
-            w2 = ttnn.add(gt2, ttnn.multiply(tie, 0.5))
-            inside = ttnn.multiply(ttnn.ge(delta, -self.clip), ttnn.le(delta, self.clip))
-            d = ttnn.add(ttnn.multiply(w1, err), ttnn.multiply(ttnn.multiply(w2, inside), err_c))
-            return {"value_loss": value_loss, "d_value": ttnn.multiply(d, scale)}
+            # Exact torch.max + clamp backward collapsed from 15 ops to 6 ops:
+            # - Inside [-clip, clip]: v_clipped == value -> err_c == err -> total gradient weight is 1 regardless of tie/branch.
+            # - Outside [-clip, clip]: clipped branch has 0 grad -> weight is w1 = 1 (t1 > t2), 0.5 (t1 == t2), 0 (t1 < t2) = 0.5 * (gt + ge).
+            w1 = ttnn.add(ttnn.gt(t1, t2), ttnn.ge(t1, t2), activations=[U(UT.MUL_UNARY_SFPU, 0.5)])
+            inside = ttnn.le(ttnn.abs(delta), self.clip)
+            d_value = ttnn.multiply(err, ttnn.maximum(w1, inside), activations=[U(UT.MUL_UNARY_SFPU, scale)])
+            return {"value_loss": value_loss, "d_value": d_value}
         return {"value_loss": self._mean_rows(t1), "d_value": ttnn.multiply(err, scale)}
 
     # -- KL (adaptive learning rate; no gradient) ---------------------------------------------------------------------------

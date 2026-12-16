@@ -60,3 +60,13 @@ def test_phase4_acceptance_rule(env):
     assert tt_run_passes(env, [s["final_reward_mean"]] * 3)  # the reference itself passes
     assert not tt_run_passes(env, [thr - 1e-3 * max(1.0, abs(thr))] * 3)
     assert not tt_run_passes(env, [float("nan")] * 3) and not tt_run_passes(env, [])
+
+
+def test_committed_bf16_runs_pass_phase4_criterion():
+    import json
+    import pathlib
+
+    summary = json.loads((pathlib.Path(__file__).resolve().parents[2] / "docs" / "porting" / "tt_runs_bf16" / "summary.json").read_text())
+    for env in ENV_NAMES:
+        c = summary["envs"][env]["criterion"]
+        assert c["passes"] and c["all_finite"] and c["tt_mean"] >= c["threshold"], env

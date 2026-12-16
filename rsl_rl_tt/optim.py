@@ -72,7 +72,7 @@ def clip_grad_norm(ctx: TTContext, grads: list, max_norm: float) -> tuple[list, 
     total = sqrt(sum_k ||g_k||^2); coef = min(max_norm / (total + 1e-6), 1); g_k *= coef (in place). (One call per model: actor and critic
     are clipped separately, exactly like upstream; DECISIONS C-1.)"""
     ttnn = ctx.ttnn
-    cfg = ctx.compute_cfg
+    cfg = ctx.compute_cfg_fp32
     total_sq = None
     for g in grads:
         sq = ttnn.sum(ttnn.square(g), dim=(0, 1), keepdim=True, compute_kernel_config=cfg)  # [1, 1]

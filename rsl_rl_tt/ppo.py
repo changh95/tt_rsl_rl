@@ -51,23 +51,23 @@ class TTPPO(TraceMixin, PPO):
         mesh_shape = tuple(tt_cfg.pop("mesh_shape", (1, 1)))
         self.trace_enabled = bool(tt_cfg.pop("trace", False))  # capture/replay the act step and the mini-batch step (Phase 5); results are bit-identical to eager
         self.math_fidelity = str(tt_cfg.pop("math_fidelity", "HiFi4"))  # anything but HiFi4 is a Phase 5 precision EXPERIMENT (docs/porting/PERF.md)
+        self.dtype = str(tt_cfg.pop("dtype", "float32"))  # "float32" (default, full v1 parity) or "bfloat16" (opt-in mixed precision)
+        self.device_rng = bool(tt_cfg.pop("device_rng", False))  # opt-in performance mode (BRIEF 3.5): sample action noise on device instead of host torch.randn
         self.replica_check_interval = int(tt_cfg.pop("replica_check_interval", 0))  # multi-chip: every k-th update() verifies that all chips hold identical state (0 = off)
         self._updates = 0
         self._mesh_kwargs = {k: tt_cfg.pop(k) for k in ("fabric_config", "trace_region_size", "l1_small_size") if k in tt_cfg}
         if tt_cfg:
             raise ValueError(f"unknown tt_cfg keys: {sorted(tt_cfg)}")
         if self.trace_enabled:
-            # one trace per mini-batch step plus the act step; a trace of this graph takes ~8.3 MB regardless of the tensor sizes (it records commands, not data;
-            # measured at 16 mini-batches, hidden [1024, 1024, 512]), so the region grows with num_mini_batches (default 12 MiB per trace, at least 128 MiB)
-            # (x2 on several chips: the gradient exchange adds ~40 collective ops to every mini-batch trace)
-            # a recurrent mini-batch step unrolls T steps x layers of the cell forward and the BPTT: its trace is about T x layers times larger
+            # one trace per mini-batch step plus act, per-step process_env_step, gae, and update.prep; a trace records commands, not data
             unroll = 1
             for model in (actor, critic):
                 if getattr(model, "is_recurrent", False):
                     unroll += storage.num_transitions_per_env * model.rnn.rnn.num_layers
                 if getattr(model, "obs_groups_2d", None):
                     unroll += 2 * len(model.cnns)
-            self._mesh_kwargs.setdefault("trace_region_size", max(128, 12 * (self.num_mini_batches + 2)) * unroll * (2 if mesh_shape[0] * mesh_shape[1] > 1 else 1) * 1024 * 1024)
+            extra_mb = max(32, 2 * storage.num_transitions_per_env)
+            self._mesh_kwargs.setdefault("trace_region_size", (max(128, 12 * (self.num_mini_batches + 3)) * unroll + extra_mb) * (2 if mesh_shape[0] * mesh_shape[1] > 1 else 1) * 1024 * 1024)
         if mesh_shape[0] * mesh_shape[1] > 1:
             self._mesh_kwargs.setdefault("fabric_config", "FABRIC_1D")  # the cross-chip gather / sum needs the fabric (ADR-0004 A-1; measured on the tray subset)
         self.tray = acquire_tray_mesh(mesh_shape, **self._mesh_kwargs)
@@ -78,7 +78,7 @@ class TTPPO(TraceMixin, PPO):
                 "a captured trace is alive on this mesh: construct every TTPPO BEFORE the first trace is captured, or call release_traces() on the "
                 "algorithm that owns them (TTNN_ISSUES T-15)"
             )
-        self.ctx = TTContext.create(self.tray.mesh_device, math_fidelity=self.math_fidelity, mesh_shape=self.tray.mesh_shape)
+        self.ctx = TTContext.create(self.tray.mesh_device, math_fidelity=self.math_fidelity, mesh_shape=self.tray.mesh_shape, dtype=self.dtype)
         if self.trace_enabled:
             self.tray.add_close_hook(self.release_traces)  # captured traces must be released before the device is closed
         self._validate_batch_alignment(storage)
@@ -163,6 +163,14 @@ class TTPPO(TraceMixin, PPO):
             self._buf["update.last_std"] = self.ctx.zeros(1, self.tt_actor.distribution.dim_p, batch_sharded=False)
         if self.trace_enabled:
             self.storage.preallocate()
+            # Preallocate trace input buffers before any capture (T-15)
+            self._buf["proc.packed"] = self.ctx.upload_rm_into(None, torch.zeros(storage.num_envs, 32, dtype=torch.float32), op="H-6", batch_sharded=True)
+            if not self.recurrent:
+                n_local = self.storage.local_batch_size
+                self._buf["update.perm"] = self.ctx.upload_index(torch.arange(n_local, dtype=torch.int64).repeat(self.ctx.n_chips), op="H-6")
+            if not self.hetero:
+                self._buf["update.old_var"] = self.ctx.put(None, self.tt_actor.distribution.var)
+                self._buf["update.old_log_std"] = self.ctx.put(None, self.tt_actor.distribution.log_std)
         self.timer = SectionTimer(self.ctx, enabled=False)  # `alg.timer.enabled = True` profiles the sections below (adds device syncs)
         self._actor_stale = False  # True while the device holds newer actor parameters than the torch mirror
         self._critic_stale = False  # the same for the critic
@@ -348,7 +356,8 @@ class TTPPO(TraceMixin, PPO):
             else:
                 actor_in = ttnn.to_layout(actor_in, ttnn.TILE_LAYOUT)
                 critic_in = actor_in if share else ttnn.to_layout(critic_in, ttnn.TILE_LAYOUT)
-            noise = ttnn.to_layout(noise, ttnn.TILE_LAYOUT)
+            if not self.device_rng:
+                noise = ttnn.to_layout(noise, ttnn.TILE_LAYOUT)
         mean, dist = actor.policy_forward(actor_in)  # dist: the distribution itself, or the per-row state of a heteroscedastic one
         action = dist.sample(mean, noise)
         logp = dist.log_prob(action, mean)
@@ -369,15 +378,17 @@ class TTPPO(TraceMixin, PPO):
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions (forward passes on the device); everything but the actions stays on the device until process_env_step()."""
         ctx = self.ctx
+        ttnn = ctx.ttnn
         actor, critic = self.tt_actor, self.tt_critic
         rows = obs.batch_size[0]
         dist = actor.distribution
         share = self.storage.share_obs
         traced = self.trace_enabled
         assert not traced or self.storage.persistent, "a traced act step needs the persistent (preallocated) rollout storage"
-        # parity mode (BRIEF 3.5): the noise is drawn on the host from the global generator, the stream upstream's Normal.sample() uses
-        # (randn of shape [rows, A]); padded action columns get zero noise.
-        self._noise_host = pad_matrix(torch.randn(rows, actor.output_dim), rows, dist.dim_p, out=self._noise_host)
+        if not self.device_rng:
+            # parity mode (BRIEF 3.5): the noise is drawn on the host from the global generator, the stream upstream's Normal.sample() uses
+            # (randn of shape [rows, A]); padded action columns get zero noise.
+            self._noise_host = pad_matrix(torch.randn(rows, actor.output_dim), rows, dist.dim_p, out=self._noise_host)
         with self.timer.section("act.upload_obs"):
             if traced:  # persistent ROW_MAJOR input buffers, written in place (copy_host_to_device_tensor); the trace tilizes them
                 if self._critic_has_actor_prefix:
@@ -392,12 +403,23 @@ class TTPPO(TraceMixin, PPO):
                     else:
                         critic_in = critic.obs_to_device_rm(obs, into=self._buf.get("act.critic_in"))
                         self._buf["act.critic_in"] = critic_in
-                noise = ctx.upload_rm_into(self._buf.get("act.noise"), self._noise_host, op="H-4", batch_sharded=True)
-                self._buf["act.noise"] = noise
+                if self.device_rng:
+                    # Performance mode (BRIEF 3.5): sample noise directly on device OUTSIDE the trace (so every replay draws fresh noise; ADR-0001)
+                    if "act.noise" not in self._buf:
+                        self._buf["act.noise"] = ctx.zeros(rows, dist.dim_p, batch_sharded=True)
+                    raw_n = ttnn.randn((rows // ctx.n_chips, dist.dim_p), device=ctx.mesh, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                    noise = ctx.put(self._buf["act.noise"], ttnn.multiply(raw_n, dist.mask))
+                else:
+                    noise = ctx.upload_rm_into(self._buf.get("act.noise"), self._noise_host, op="H-4", batch_sharded=True)
+                    self._buf["act.noise"] = noise
             else:
                 actor_in = actor.obs_to_device(obs)
                 critic_in = actor_in if share else critic.obs_to_device(obs)
-                noise = ctx.upload(self._noise_host, op="H-4", batch_sharded=True)
+                if self.device_rng:
+                    raw_n = ttnn.randn((rows // ctx.n_chips, dist.dim_p), device=ctx.mesh, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                    noise = ttnn.multiply(raw_n, dist.mask)
+                else:
+                    noise = ctx.upload(self._noise_host, op="H-4", batch_sharded=True)
         if self.recurrent and self.storage.step == 0:  # the hidden state at the start of the rollout (carried over from the previous one): the start of every mini-batch's first trajectory
             for m in (actor, critic):
                 if m.recurrent:
@@ -433,12 +455,33 @@ class TTPPO(TraceMixin, PPO):
                 return ctx.download(out["action_rm"], op="H-2").contiguous()  # the one per-step sync point (H-2; sliced ROW_MAJOR on device)
             return ctx.download(out["action"], op="H-2")[:, : actor.output_dim].contiguous()  # the one per-step sync point (H-2)
 
+    def _proc_graph(self, step: int, packed_rm: Any, pending: dict, intrinsic: Any) -> None:
+        """Device ops of one traced `process_env_step`: tilize scalars, add RND + time-out bootstrap, copy into persistent storage slot `step`, and reset recurrent state."""
+        ttnn = self.ctx.ttnn
+        packed = ttnn.to_layout(packed_rm, ttnn.TILE_LAYOUT)
+        reward, done, time_out = packed[:, 0:1], packed[:, 1:2], packed[:, 2:3]
+        if intrinsic is not None:
+            reward = ttnn.add(reward, intrinsic)
+        reward = ttnn.add(reward, ttnn.multiply(ttnn.multiply(pending["value"], time_out), self.gamma))
+        slot = self.storage._slots[step]
+        share = self.storage.share_obs
+        for key, tensor in pending.items():
+            if not (key == "critic_obs" and share):
+                self.ctx.put(slot[key], tensor)
+        self.ctx.put(slot["reward"], reward)
+        self.ctx.put(slot["done"], done)
+        if self.recurrent:
+            keep = ttnn.subtract(1.0, done)
+            self.tt_actor.reset_state(keep)
+            self.tt_critic.reset_state(keep)
+
     def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
         """Record one environment step on the device: upload (reward, done, time_out) in ONE tensor, bootstrap time-outs with V(s_t)."""
         ttnn = self.ctx.ttnn
         pending, self._pending = self._pending, None
         assert pending is not None, "process_env_step() without a preceding act()"
         with self.timer.section("process_env_step"):
+            intrinsic = None
             if self.rnd_tt is not None:
                 # upstream: intrinsic = rnd.get_intrinsic_reward(obs AFTER the step); rewards += intrinsic, before the time-out bootstrap. FIRST thing in this method: the traced reward graph is replayed here,
                 # and a tensor allocated before the replay and alive across it would be overwritten (T-15); the result is a persistent buffer
@@ -446,6 +489,22 @@ class TTPPO(TraceMixin, PPO):
                     intrinsic = self._rnd_reward(obs)
                     self.intrinsic_rewards = self.ctx.download(intrinsic, op="H-9")[:, 0].contiguous()  # for the runner's logging only (H-9)
             self._proc_host = pack_step_scalars(rewards, dones, extras.get("time_outs"), out=self._proc_host)
+            if self.trace_enabled and not self.storage.rnd_own:
+                # Traced path: ROW_MAJOR upload (no host tilize) + per-step trace writing directly into preallocated storage slot `step`.
+                step = self.storage.step
+                if step >= self.storage.num_transitions_per_env:
+                    raise OverflowError("Rollout buffer overflow! You should call clear() before adding new transitions.")
+                packed_rm = self.ctx.upload_rm_into(self._buf.get("proc.packed"), self._proc_host, op="H-1", batch_sharded=True)
+                self._buf["proc.packed"] = packed_rm
+                key = f"proc.{step}"
+                if key in self._traces:
+                    self._replay(key)
+                else:
+                    self._proc_graph(step, packed_rm, pending, intrinsic)
+                    self._capture(key, lambda step=step, packed_rm=packed_rm, pending=pending, intrinsic=intrinsic: self._proc_graph(step, packed_rm, pending, intrinsic))
+                self.storage._steps.append(self.storage._slots[step])
+                self.storage.step += 1
+                return
             packed = self.ctx.upload(self._proc_host, op="H-1", batch_sharded=True)
             reward, done, time_out = packed[:, 0:1], packed[:, 1:2], packed[:, 2:3]
             if self.rnd_tt is not None:
@@ -653,6 +712,37 @@ class TTPPO(TraceMixin, PPO):
                     rnd_grads = [ctx.mean_over_chips(g) for g in rnd_grads]
                 self.rnd_tt.apply(rnd_grads)
 
+    def _update_prep_graph(self, perm: Any, mb: int, rows: int) -> None:
+        """Device ops of `pack_table + shuffle + split_slice -> self._mb[0..mb-1]` (traced on subsequent updates)."""
+        ctx = self.ctx
+        st = self.storage
+        extra = self.sym_tt.mirror_blocks(st) if self.sym_tt is not None else None
+        if ctx.is_bf16 and not self.recurrent and extra is None and not st.store_std and not st.rnd_own:
+            obs_bf16, tail_fp32 = st.packed_table_bf16()
+            obs_shuf, tail_shuf = st.shuffle_bf16(obs_bf16, tail_fp32, perm)
+            get_parts = lambda i: st.split_slice_bf16(obs_shuf, tail_shuf, i * rows, (i + 1) * rows)
+        else:
+            packed = st.packed_table(extra=extra)
+            shuffled = st.shuffle(packed, perm)
+            get_parts = lambda i: st.split_slice(shuffled, i * rows, (i + 1) * rows)
+        if len(self._mb) != mb:
+            self._mb = [{} for _ in range(mb)]
+        alias_of = {}
+        if st.share_obs:
+            alias_of["critic_obs"] = "actor_obs"
+        if st.rnd_source in ("actor", "critic"):
+            alias_of["rnd_obs"] = "actor_obs" if (st.rnd_source == "actor" or st.share_obs) else "critic_obs"
+        for i in range(mb):
+            parts = get_parts(i)
+            if self.normalize_advantage_per_mini_batch and rows > 1:
+                parts["advantages"] = st.normalize(parts["advantages"], rows)
+            dst = self._mb[i]
+            for k, v in parts.items():
+                if k not in alias_of:
+                    dst[k] = ctx.put(dst.get(k), v)
+            for k, src_k in alias_of.items():
+                dst[k] = dst[src_k]
+
     def update(self) -> dict[str, float]:
         """PPO optimisation epochs over the stored rollout (upstream `PPO.update`), entirely on the device; with `trace` the mini-batch step is replayed."""
         ctx = self.ctx
@@ -670,34 +760,25 @@ class TTPPO(TraceMixin, PPO):
         if not self.hetero:  # (heteroscedastic: the old std of every sample is in the storage)
             for key, value in (("update.old_var", dist.var), ("update.old_log_std", dist.log_std)):
                 self._buf[key] = ctx.put(self._buf.get(key), value)
-        with self.timer.section("update.pack_table"):
-            packed = st.packed_table(extra=self.sym_tt.mirror_blocks(st) if self.sym_tt is not None else None)
         # one permutation per update, reused by every epoch (upstream mini_batch_generator); drawn on the host (parity mode, H-4); one independent permutation of
         # each chip's own rows (a randperm per rank), the chips' permutations one after the other
         with self.timer.section("update.shuffle_gather"):
             if self.recurrent:  # upstream's recurrent generator does not shuffle: mini-batch i = the environments [i E, (i + 1) E), whole trajectories, the same ones in every epoch: a FIXED gather
-                shuffled = st.shuffle(packed, self._rec_perm)
+                perm = self._rec_perm
             else:
                 permutations = torch.cat([torch.randperm(n) for _ in range(ctx.n_chips)])
-                shuffled = st.shuffle(packed, ctx.upload_index(permutations, op="H-4"))
-            # Slice shuffled table into per-minibatch persistent buffers ONCE per update (reused across all epochs: avoids 5x redundant slicing).
-            if len(self._mb) != mb:
-                self._mb = [{} for _ in range(mb)]
-            for i in range(mb):
-                parts = st.split_slice(shuffled, i * rows, (i + 1) * rows)
-                if self.normalize_advantage_per_mini_batch and rows > 1:
-                    parts["advantages"] = st.normalize(parts["advantages"], rows)
-                dst = self._mb[i]
-                alias_of = {}
-                if st.share_obs:
-                    alias_of["critic_obs"] = "actor_obs"
-                if st.rnd_source in ("actor", "critic"):
-                    alias_of["rnd_obs"] = "actor_obs" if (st.rnd_source == "actor" or st.share_obs) else "critic_obs"
-                for k, v in parts.items():
-                    if k not in alias_of:
-                        dst[k] = ctx.put(dst.get(k), v)
-                for k, src_k in alias_of.items():
-                    dst[k] = dst[src_k]
+                if self.trace_enabled:
+                    perm = ctx.upload_index_into(self._buf.get("update.perm"), permutations, op="H-4")
+                    self._buf["update.perm"] = perm
+                else:
+                    perm = ctx.upload_index(permutations, op="H-4")
+            if self.trace_enabled and "update.prep" in self._traces:
+                self._replay("update.prep")
+            else:
+                self._update_prep_graph(perm, mb, rows)
+                if self.trace_enabled:
+                    self._update_prep_graph(perm, mb, rows)  # warm-up 2: compile in-place copies into self._mb[i]
+                    self._capture("update.prep", lambda perm=perm, mb=mb, rows=rows: self._update_prep_graph(perm, mb, rows))
         for name in self._loss_names():
             acc = self._acc("update.acc." + name)
             ctx.put(acc, ttnn.multiply(acc, 0.0))
