@@ -6,7 +6,7 @@ Parallel RL training on `Isaac-Velocity-Rough-AnymalD` (`--stairs-only`: ascendi
 - **Training (Blackhole p150a):** unmodified upstream `OnPolicyRunner` + `rsl_rl_tt.ppo:TTPPO` (`--dtype bfloat16 --device-rng`, ADR-0008).
 - **Replay & RTX rendering:** Blackhole-trained `model_1499.pt` loaded directly into unmodified official Isaac Lab `play.py` (`physics=newton_mjwarp`) with Isaac Sim 6.2 RTX video recording (`anymal_stairs.mp4`, 720p, 300 frames, 2.0 MB).
 
-[![ANYmal-D stairs RTX playback preview](preview.png)](anymal_stairs.mp4)
+[![ANYmal-D stairs RTX playback preview](anymal_stairs.gif)](anymal_stairs.mp4)
 
 ## Results (1,024 robots × 24 steps × 1,500 iterations = 36.9 M steps)
 
