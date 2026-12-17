@@ -1,0 +1,7 @@
+{
+  "episodes": 257,
+  "mean_reward": 14.030786852196497,
+  "mean_length": 933.5953307392996,
+  "timeouts": 221,
+  "falls": 36
+}

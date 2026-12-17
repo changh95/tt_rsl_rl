@@ -74,7 +74,13 @@ Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `new
    scripts/run_phase8_final.sh                                                # full Phase 8 device verification chain
    ```
 
-**Examples:** [`examples/`](examples/README.md) — [`g1_walk/`](examples/g1_walk/README.md): train a Unitree G1 to walk on 1 chip or multi-chip (`train.py`, MuJoCo on CPU, PPO on Blackhole) and replay / record it (`play.py`).
+**Examples:** [`examples/`](examples/README.md) — [`g1_walk/`](examples/g1_walk/README.md) (Unitree G1 walking, MuJoCo CPU + 1/8 Blackhole chips) · [`anymal_stairs/`](examples/anymal_stairs/README.md) (128–4,096 ANYmal-D robots climbing stairs in parallel, Isaac Lab 3.0 on RTX 5090 + PPO on Blackhole p150a).
+
+## Demo: 1,024 ANYmal-D robots climbing stairs — RTX 5090 sim + Blackhole p150a PPO
+
+[![ANYmal-D stairs RTX playback preview](docs/porting/demo_anymal_stairs/preview.png)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)
+
+1,024 parallel ANYmal-D robots (`Isaac-Velocity-Rough-AnymalD --stairs-only`, 235-dim height-scanner obs, `[512, 256, 128]` MLP) simulated on **RTX 5090** (Isaac Lab 3.0 Newton) while **Blackhole p150a** trains PPO (`bf16`, **72 ms/iter update**): **1,500 iterations (36.9 M steps) in 12.7 min**, stair curriculum **0.0 → 3.28**, deterministic 256-robot eval **14.03 reward / 933.6 steps**, replayed directly in unmodified Isaac Lab `play.py` with **Isaac Sim 6.2 RTX video** (**[MP4 (720p, 2.0 MB)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)** · [**run it yourself: `examples/anymal_stairs/`**](examples/anymal_stairs/README.md) · [curves & details](docs/porting/demo_anymal_stairs/README.md)).
 
 ## Demo: a Unitree G1 learns to walk on command — 1 chip (p150a) & 8 chips (Galaxy 2×4)
 

@@ -5,6 +5,7 @@ TT backend is switched on by one function (`rsl_rl_tt.bridge.config.tt_agent_cfg
 
 | Example | What it shows |
 |---|---|
-| [`g1_walk/`](g1_walk/README.md) | A Unitree G1 learns to walk on command: MuJoCo simulates 4096 robots on the CPU, PPO trains on all eight chips of the tray (28 min); `play.py` replays checkpoints and records the video |
+| [`g1_walk/`](g1_walk/README.md) | A Unitree G1 learns to walk on command: MuJoCo simulates 4096 robots on the CPU, PPO trains on 1 chip (p150a) or 8 chips (Galaxy); `play.py` replays checkpoints and records the video |
+| [`anymal_stairs/`](anymal_stairs/README.md) | 128–4,096 ANYmal-D robots learn to climb & descend stairs in parallel: Isaac Lab 3.0 simulates on RTX 5090 (Newton / Isaac Sim 6.2, optional live 3D viewer), PPO trains on Blackhole p150a (`bf16` / `fp32`); `play.sh` replays & records RTX video |
 
 The longer-running, documented demos behind them live in `docs/porting/` (`demo_g1/`); the examples use the same library code in `rsl_rl_tt/demos/`.
