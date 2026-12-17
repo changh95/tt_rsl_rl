@@ -78,6 +78,14 @@ def run_isaac_v3(args) -> None:
         if args.seed is not None:
             agent_cfg.seed = args.seed
         apply_env_overrides(args, env_cfg)
+        if getattr(args, "stairs_only", False):
+            tg = getattr(getattr(getattr(env_cfg, "scene", None), "terrain", None), "terrain_generator", None)
+            if tg is not None and isinstance(getattr(tg, "sub_terrains", None), dict):
+                stairs = {k: v for k, v in tg.sub_terrains.items() if "stairs" in k}
+                if stairs:
+                    for v in stairs.values():
+                        v.proportion = 1.0 / len(stairs)
+                    tg.sub_terrains = stairs
         env_cfg.seed = agent_cfg.seed
         env = create_isaaclab_env(
             args.task,
@@ -155,6 +163,7 @@ def main() -> None:
             add_frontend_args(ap)
             add_launcher_args(ap)
             ap.add_argument("--headless", action="store_true", default=False, help="no-op compatibility flag (Isaac Lab 3.x is headless by default)")
+            ap.add_argument("--stairs-only", action="store_true", default=False, help="rough-terrain tasks: keep only ascending/descending pyramid stairs sub-terrains")
             args, remaining = setup_preset_cli(ap, sys.argv[1:])
             set_hydra_args(remaining)
             run_isaac_v3(args)

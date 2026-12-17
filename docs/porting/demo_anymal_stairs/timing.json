@@ -1,0 +1,15 @@
+{
+  "iterations": 1500,
+  "num_envs": 1024,
+  "num_steps_per_env": 24,
+  "wall_s": 760.1704993247986,
+  "ms_per_iter": 506.78033288319904,
+  "steps": 36000,
+  "mean_step_rtt_ms": 14.618403640446356,
+  "mean_env_step_ms": 13.448041278351512,
+  "mean_env_pure_ms": 13.113940694809166,
+  "mean_bridge_ms": 1.1703623620948438,
+  "sent_bytes": 1772504506,
+  "received_bytes": 34915282060,
+  "profiled": false
+}
