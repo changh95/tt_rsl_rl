@@ -50,12 +50,17 @@ def plot(ref_paths: list[str], tt_paths: list[str], out_png: Path, metric: str, 
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
+    _col = lambda rs: (metric if any(r.get(metric) is not None for r in rs) else ("Training/mean_reward" if metric == "Train/mean_reward" else "Train/mean_reward"))
     for i, p in enumerate(ref_paths):
-        rows = [r for r in load(p) if r.get(metric) is not None]
-        ax.plot([r["iteration"] for r in rows], [r[metric] for r in rows], color="0.6", linewidth=1.0, label="reference" if i == 0 else None)
+        raw = load(p)
+        m = _col(raw)
+        rows = [r for r in raw if r.get(m) is not None]
+        ax.plot([r["iteration"] for r in rows], [r[m] for r in rows], color="0.6", linewidth=1.0, label="reference" if i == 0 else None)
     for i, p in enumerate(tt_paths):
-        rows = [r for r in load(p) if r.get(metric) is not None]
-        ax.plot([r["iteration"] for r in rows], [r[metric] for r in rows], linewidth=1.2, label=f"TT, run {i}")
+        raw = load(p)
+        m = _col(raw)
+        rows = [r for r in raw if r.get(m) is not None]
+        ax.plot([r["iteration"] for r in rows], [r[m] for r in rows], linewidth=1.2, label=f"TT, run {i}")
     ax.set_xlabel("iteration")
     ax.set_ylabel(metric)
     ax.set_title(title)

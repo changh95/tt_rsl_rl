@@ -43,7 +43,7 @@ def test_upstream_runner_trains_on_every_env_and_logs_the_expected_scalars(name,
     rows = _rows(tmp_path / "metrics.csv")
     assert len(rows) == 3 and info["iterations"] == 3
     cols = set(rows[0].keys())
-    assert {"iteration", "wall_s", "Loss/value", "Loss/surrogate", "Loss/entropy", "Loss/learning_rate", "Policy/mean_std", "Perf/collection_time", "Perf/learning_time"} <= cols
+    assert {"iteration", "wall_s", "Loss/value", "Loss/surrogate", "Loss/entropy", "Optimizer/learning_rate", "Model/mean_policy_std", "Performance/collection_time", "Performance/learning_time"} <= cols
     assert all(torch.isfinite(torch.tensor(float(r["Loss/value"]))) for r in rows)
     assert (tmp_path / "config.json").exists() and list(tmp_path.glob("model_*.pt"))  # config dumped, final model saved by the runner
 

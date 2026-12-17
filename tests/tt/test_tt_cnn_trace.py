@@ -44,7 +44,7 @@ def test_traced_cnn_training_is_bit_identical_to_eager(traced_mesh, tmp_path):  
         cols = ea[0].split(",")
         assert cols == ta[0].split(",")
         differ, checked = {}, 0
-        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Loss/learning_rate", "Policy/mean_std", "Train/mean_reward"):
+        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Optimizer/learning_rate", "Model/mean_policy_std", "Training/mean_reward"):
             if col not in cols:
                 continue
             k = cols.index(col)

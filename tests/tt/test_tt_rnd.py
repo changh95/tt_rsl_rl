@@ -181,14 +181,14 @@ def test_the_runner_trains_with_rnd_and_logs_it(tt_mesh, tmp_path):
     steps = 4 * spec.num_steps
     assert alg.rnd.update_counter == steps
     assert alg.intrinsic_rewards.shape == (env.num_envs,) and alg.intrinsic_rewards.dtype == torch.float32 and torch.isfinite(alg.intrinsic_rewards).all()
-    assert alg.rnd.weight == pytest.approx(0.3)  # the step schedule switched to its final value after 3 steps
+    assert alg.rnd.weight == pytest.approx(0.3 * env.step_dt)  # v6.1.0 (#312) scales final_value by step_dt too
     rows = (tmp_path / "metrics.csv").read_text().splitlines()
     cols = rows[0].split(",")
-    for col in ("Loss/rnd", "Rnd/mean_extrinsic_reward", "Rnd/mean_intrinsic_reward", "Rnd/weight"):
+    for col in ("Loss/rnd", "Rnd/mean_extrinsic_reward", "Rnd/mean_intrinsic_reward", "Rnd/rnd_weight"):
         assert col in cols, f"{col} missing from the log columns {cols}"
     last = rows[-1].split(",")
     rnd_loss = float(last[cols.index("Loss/rnd")])
-    assert 0.0 < rnd_loss < 100.0 and float(last[cols.index("Rnd/weight")]) == pytest.approx(0.3)
+    assert 0.0 < rnd_loss < 100.0 and float(last[cols.index("Rnd/rnd_weight")]) == pytest.approx(0.3 * env.step_dt)
     # the storage got the intrinsic reward: with a weight of 0 the rewards are the extrinsic ones, otherwise they differ
     host_ops = alg.ctx.host_ops.snapshot()
     assert host_ops["calls"]["H-9"] == steps and host_ops["bytes"]["H-9"] == steps * env.num_envs * 4

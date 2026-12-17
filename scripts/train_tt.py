@@ -41,11 +41,13 @@ def plot(env_name: str, seeds, tt_dir: Path, out_png: Path, golden_dir: Path = G
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
     for seed in seeds:
         g = load_curve(env_name, seed, golden_dir)
-        ax.plot([r["iteration"] for r in g if r.get("Train/mean_reward") is not None], [r["Train/mean_reward"] for r in g if r.get("Train/mean_reward") is not None], color="0.65", linewidth=1.0, label="upstream CPU (golden)" if seed == seeds[0] else None)
+        gc = "Training/mean_reward" if (g and "Training/mean_reward" in g[-1]) else "Train/mean_reward"
+        ax.plot([r["iteration"] for r in g if r.get(gc) is not None], [r[gc] for r in g if r.get(gc) is not None], color="0.65", linewidth=1.0, label="upstream CPU (golden)" if seed == seeds[0] else None)
         t = load_curve(env_name, seed, tt_dir)
-        ax.plot([r["iteration"] for r in t if r.get("Train/mean_reward") is not None], [r["Train/mean_reward"] for r in t if r.get("Train/mean_reward") is not None], linewidth=1.2, label=f"TT {TT_LABEL}, seed {seed}")
+        tc = "Training/mean_reward" if (t and "Training/mean_reward" in t[-1]) else "Train/mean_reward"
+        ax.plot([r["iteration"] for r in t if r.get(tc) is not None], [r[tc] for r in t if r.get(tc) is not None], linewidth=1.2, label=f"TT {TT_LABEL}, seed {seed}")
     ax.set_xlabel("iteration")
-    ax.set_ylabel("Train/mean_reward")
+    ax.set_ylabel("mean_reward")
     ax.set_title(f"{env_name}: TT ({TT_LABEL}) vs upstream CPU golden curves")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=7)

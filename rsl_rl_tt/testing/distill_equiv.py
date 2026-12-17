@@ -64,7 +64,7 @@ def run_update(alg: Any) -> dict:
     out = lambda: ctx.download(alg.tt_student.forward(alg.tt_student.obs_to_device(eval_obs)), op="H-2")[:, : alg.tt_student.output_dim]
     before = out()
     fill_storage(alg)
-    loss = alg.update()["behavior"]
+    loss = alg.update()[0]["behavior"]
     return {"before": before, "after": out(), "loss": loss}
 
 

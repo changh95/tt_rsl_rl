@@ -22,8 +22,16 @@ def load_curve(env_name: str, seed: int, golden_dir: Path = GOLDEN_DIR) -> list[
         return [{k: (float(v) if v != "" else None) for k, v in row.items()} for row in csv.DictReader(f)]
 
 
+def reward_col(row: dict) -> str:
+    """v6.1.0 logs `Training/mean_reward`; committed v5.5.2 baselines used `Train/mean_reward`."""
+    return "Training/mean_reward" if "Training/mean_reward" in row else "Train/mean_reward"
+
+
 def final_reward(rows: list[dict]) -> float:
-    vals = [r["Train/mean_reward"] for r in rows[-FINAL_WINDOW:] if r.get("Train/mean_reward") is not None]
+    if not rows:
+        return float("nan")
+    col = reward_col(rows[-1])
+    vals = [r[col] for r in rows[-FINAL_WINDOW:] if r.get(col) is not None]
     return statistics.mean(vals)
 
 

@@ -90,7 +90,7 @@ def test_traced_training_is_bit_identical_to_eager(traced_mesh, name, tmp_path):
         cols = ea[0].split(",")
         assert cols == ta[0].split(",")
         checked = 0
-        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Loss/learning_rate", "Policy/mean_std", "Train/mean_reward"):
+        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Optimizer/learning_rate", "Model/mean_policy_std", "Training/mean_reward"):
             if col not in cols:  # e.g. no episode finished yet -> no episode statistics
                 continue
             k = cols.index(col)
@@ -176,7 +176,7 @@ def run_iteration(alg, env, num_steps, seed, recorded=None):
             transitions, nxt = recorded, recorded[-1][2]
         alg.compute_returns(nxt)
     torch.manual_seed(seed + 10_000)
-    return alg.update(), transitions
+    return alg.update()[0], transitions
 
 
 def test_traced_path_survives_load(traced_mesh, tmp_path):

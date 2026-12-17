@@ -137,7 +137,7 @@ def test_upstream_checkpoint_resumes_on_tt_with_identical_device_state(tt_mesh, 
     after = alg.get_policy().state_dict()
     assert any(not torch.equal(before[k], after[k]) for k in before if k.endswith("weight")), "training after load did not change the weights"
     assert all(torch.isfinite(v).all() for v in after.values() if v.is_floating_point())
-    assert tt_runner.current_learning_iteration == saved["iter"] + 1  # upstream convention: the saved iteration is re-run first, then it advances
+    assert tt_runner.current_learning_iteration == saved["iter"] + 2  # v6.1.0 (#313): resume continues at saved["iter"] + 1 for 2 iterations -> saved["iter"] + 2
 
 
 def test_partial_load_keeps_the_current_optimizer_state_like_upstream(tt_mesh, tmp_path):

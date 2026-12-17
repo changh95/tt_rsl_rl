@@ -59,7 +59,7 @@ def test_traced_distillation_is_bit_identical_to_eager(traced_mesh, name, teache
         cols = ea[0].split(",")
         assert cols == ta[0].split(",") and "Loss/behavior" in cols
         differ, checked = {}, 0
-        for col in ("Loss/behavior", "Policy/mean_std", "Train/mean_reward"):
+        for col in ("Loss/behavior", "Model/mean_policy_std", "Training/mean_reward"):
             if col not in cols:
                 continue
             k = cols.index(col)

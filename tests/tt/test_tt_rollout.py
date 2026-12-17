@@ -102,7 +102,7 @@ def test_runner_learn_trains_end_to_end_with_the_device_update(tt_mesh, name, tm
     assert std.shape[-1] == env.num_actions and torch.isfinite(std).all()
     rows = [line.split(",") for line in (tmp_path / "metrics.csv").read_text().splitlines()]
     header = rows[0]
-    for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Loss/learning_rate", "Policy/mean_std"):
+    for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Optimizer/learning_rate", "Model/mean_policy_std"):
         k = header.index(col)
         assert len(rows) == 4 and all(torch.isfinite(torch.tensor(float(r[k]))) for r in rows[1:]), col
     runner.save(str(tmp_path / "model.pt"))  # device -> mirror sync, then upstream's own save()
