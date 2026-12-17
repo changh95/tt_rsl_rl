@@ -1,0 +1,108 @@
+{
+  "backend": "TTSAC on one Blackhole chip (desktop-p150a), float32, math fidelity HiFi4, traced, unmodified OffPolicyRunner",
+  "envs": {
+    "cartpole": {
+      "seeds": {
+        "0": {
+          "iterations": 200,
+          "wall_s": 14.4,
+          "final_reward": 460.162
+        },
+        "1": {
+          "iterations": 200,
+          "wall_s": 11.9,
+          "final_reward": 494.695
+        },
+        "2": {
+          "iterations": 200,
+          "wall_s": 11.7,
+          "final_reward": 488.033
+        }
+      },
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "criterion": {
+        "tt_final_rewards": [
+          460.162,
+          494.695,
+          488.033
+        ],
+        "tt_mean": 480.9633333333333,
+        "reference_mean": 484.27,
+        "reference_std": 3.6292424370199807,
+        "threshold": 460.05649999999997,
+        "all_finite": true,
+        "passes": true
+      }
+    },
+    "pendulum": {
+      "seeds": {
+        "0": {
+          "iterations": 200,
+          "wall_s": 11.8,
+          "final_reward": -188.6932067475319
+        },
+        "1": {
+          "iterations": 200,
+          "wall_s": 11.8,
+          "final_reward": -180.06525945222378
+        },
+        "2": {
+          "iterations": 200,
+          "wall_s": 11.7,
+          "final_reward": -179.11630094742776
+        }
+      },
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "criterion": {
+        "tt_final_rewards": [
+          -188.6932067475319,
+          -180.06525945222378,
+          -179.11630094742776
+        ],
+        "tt_mean": -182.6249223823945,
+        "reference_mean": -183.5422696506977,
+        "reference_std": 3.615418575132446,
+        "threshold": -192.71938313323258,
+        "all_finite": true,
+        "passes": true
+      }
+    },
+    "tracking12": {
+      "seeds": {
+        "0": {
+          "iterations": 300,
+          "wall_s": 21.9,
+          "final_reward": 166.88021294403077
+        },
+        "1": {
+          "iterations": 300,
+          "wall_s": 21.2,
+          "final_reward": 163.56324443817138
+        },
+        "2": {
+          "iterations": 300,
+          "wall_s": 21.2,
+          "final_reward": 168.82335383605957
+        }
+      },
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "criterion": {
+        "tt_final_rewards": [
+          166.88021294403077,
+          163.56324443817138,
+          168.82335383605957
+        ],
+        "tt_mean": 166.42227040608725,
+        "reference_mean": 164.24924438222249,
+        "reference_std": 2.2376138203477716,
+        "threshold": 156.03678216311135,
+        "all_finite": true,
+        "passes": true
+      }
+    }
+  },
+  "total_wall_s": 139.4
+}

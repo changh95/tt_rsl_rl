@@ -45,12 +45,14 @@ class _BatchedEnv(VecEnv):
         device: str = "cpu",
         dones_dtype: torch.dtype = torch.long,
         time_outs_dtype: torch.dtype = torch.bool,
+        return_final_obs: bool = False,
     ) -> None:
         self.num_envs = num_envs
         self.device = device
         self.seed = seed
         self._dones_dtype = dones_dtype
         self._time_outs_dtype = time_outs_dtype
+        self._return_final_obs = return_final_obs
         self._gen = torch.Generator(device="cpu")
         self._gen.manual_seed(seed)
         self.max_episode_length = self.time_out_steps
@@ -94,6 +96,8 @@ class _BatchedEnv(VecEnv):
         extras: dict = {"time_outs": time_out.to(self._time_outs_dtype)}
         ids = done.nonzero(as_tuple=False).flatten()
         if ids.numel() > 0:
+            if self._return_final_obs:
+                extras["final_obs"] = self._compute_obs()
             log = self._episode_log(ids)
             log["Episode_Termination/terminated"] = terminated[ids].float().mean()
             log["Episode_Termination/time_out"] = time_out[ids].float().mean()

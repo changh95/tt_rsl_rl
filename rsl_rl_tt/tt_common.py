@@ -33,6 +33,7 @@ HOST_OPS = {
     "H-8": "upload per-iteration scalars as device tensors (normalizer update rate, learning rate, Adam bias corrections)",
     "H-9": "download of the per-step intrinsic reward of RND (the runner logs it every step; logging only, never fed back)",
     "H-10": "construction-time probing of the user's symmetry function on the host (derives the affine mirror maps once; never per step)",
+    "H-11": "SAC host ReplayBuffer storage, n-step batch sampling, and return-normalizer tracking (fixed-shape batches uploaded to device per gradient step)",
 }
 
 
