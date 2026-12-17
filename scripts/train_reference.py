@@ -32,12 +32,21 @@ from rsl_rl_tt.testing.envs import ENV_NAMES, IMAGE_ENV_CLASSES, RECURRENT_ENV_C
 FINAL_WINDOW = 10  # "final reward" = mean of Train/mean_reward over the last 10 iterations
 
 
-def _run_one(env_name: str, seed: int, runs_dir: str, iterations: int | None, threads: int, distribution: str = "GaussianDistribution", std_type: str = "scalar", rnd: bool = False, symmetry: bool = False, teacher: str | None = None, rnn: str | None = None) -> dict:
+def _run_one(env_name: str, seed: int, runs_dir: str, iterations: int | None, threads: int, distribution: str = "GaussianDistribution", std_type: str = "scalar", rnd: bool = False, symmetry: bool = False, teacher: str | None = None, rnn: str | None = None, sac: bool = False, critic_loss: str | None = None) -> dict:
     # imported here so that each worker process builds torch state itself
     import dataclasses
 
     from rsl_rl_tt.testing.reference import REF_SPECS, train_reference, with_rnd, with_symmetry
 
+    log_dir = os.path.join(runs_dir, env_name, f"seed{seed}")
+    if os.path.isdir(log_dir):
+        shutil.rmtree(log_dir)  # our own output directory under --runs-dir, recreated for every run
+    if sac:
+        from rsl_rl_tt.testing.reference import train_sac
+
+        info = train_sac(env_name, seed, log_dir, iterations=iterations, num_threads=threads, critic_loss_type=critic_loss)
+        info["log_dir"] = log_dir
+        return info
     spec = dataclasses.replace(REF_SPECS[env_name], distribution=distribution, std_type=std_type)
     if rnn:  # recurrent models (Phase 8.5): the partially observable cart-pole with a GRU / LSTM
         from rsl_rl_tt.testing.reference import recurrent_e2e_spec
@@ -48,9 +57,6 @@ def _run_one(env_name: str, seed: int, runs_dir: str, iterations: int | None, th
     if symmetry:
         spec = with_symmetry(env_name, spec)
 
-    log_dir = os.path.join(runs_dir, env_name, f"seed{seed}")
-    if os.path.isdir(log_dir):
-        shutil.rmtree(log_dir)  # our own output directory under --runs-dir, recreated for every run
     if teacher is not None:  # distillation (Phase 8.4): the upstream `Distillation` learns from the teacher checkpoint
         from rsl_rl_tt.testing.reference import DISTILL_ITERATIONS, train_distillation
 
@@ -75,8 +81,13 @@ def _read_metrics(path: str) -> list[dict]:
         return [{k: (float(v) if v != "" else None) for k, v in row.items()} for row in csv.DictReader(f)]
 
 
+def _reward_col(rows: list[dict]) -> str:
+    return "Training/mean_reward" if (rows and "Training/mean_reward" in rows[-1]) else "Train/mean_reward"
+
+
 def _final_reward(rows: list[dict]) -> float:
-    vals = [r["Train/mean_reward"] for r in rows[-FINAL_WINDOW:] if r.get("Train/mean_reward") is not None]
+    col = _reward_col(rows)
+    vals = [r[col] for r in rows[-FINAL_WINDOW:] if r.get(col) is not None]
     return statistics.mean(vals)
 
 
@@ -88,11 +99,12 @@ def _plot(env_name: str, curves: dict[int, list[dict]], out_png: Path) -> None:
 
     fig, ax = plt.subplots(figsize=(6, 3.6))
     for seed, rows in sorted(curves.items()):
-        xs = [r["iteration"] for r in rows if r.get("Train/mean_reward") is not None]
-        ys = [r["Train/mean_reward"] for r in rows if r.get("Train/mean_reward") is not None]
+        col = _reward_col(rows)
+        xs = [r["iteration"] for r in rows if r.get(col) is not None]
+        ys = [r[col] for r in rows if r.get(col) is not None]
         ax.plot(xs, ys, label=f"seed {seed}", linewidth=1.2)
     ax.set_xlabel("iteration")
-    ax.set_ylabel("Train/mean_reward")
+    ax.set_ylabel("mean_reward")
     ax.set_title(f"upstream rsl_rl (CPU) golden curves: {env_name}")
     ax.grid(alpha=0.3)
     ax.legend()
@@ -115,6 +127,8 @@ def main() -> None:
     ap.add_argument("--rnn", choices=("gru", "lstm"), default=None, help="recurrent actor and critic (Phase 8.5): the partially observable cart-pole with a GRU / LSTM")
     ap.add_argument("--cnn", action="store_true", help="CNN image encoder actor and critic (Phase 8.6): cartpole_img")
     ap.add_argument("--distill", action="store_true", help="distillation (Phase 8.4): a student learns from a teacher; the teachers are upstream PPO runs made on first use in --teachers")
+    ap.add_argument("--sac", action="store_true", help="off-policy Soft Actor-Critic (Phase 8.7: OffPolicyRunner + SAC)")
+    ap.add_argument("--critic-loss", choices=("categorical", "mse"), default=None, help="override SAC critic_loss_type (--sac)")
     ap.add_argument("--teachers", default=str(REPO / ".run" / "teachers"), help="directory of the teacher checkpoints <env>.pt (--distill)")
     ap.add_argument("--out", default=str(REPO / "docs" / "porting" / "golden"))
     ap.add_argument("--runs-dir", default=str(REPO / ".run" / "golden_runs"))
@@ -134,21 +148,24 @@ def main() -> None:
     infos: dict[tuple[str, int], dict] = {}
     t0 = time.time()
     with cf.ProcessPoolExecutor(max_workers=args.parallel, mp_context=__import__("multiprocessing").get_context("spawn")) as pool:
-        futs = {pool.submit(_run_one, e, s, args.runs_dir, args.iterations, args.threads, args.distribution, args.std_type, args.rnd, args.symmetry, teachers.get(e), args.rnn): (e, s) for e, s in jobs}
+        futs = {pool.submit(_run_one, e, s, args.runs_dir, args.iterations, args.threads, args.distribution, args.std_type, args.rnd, args.symmetry, teachers.get(e), args.rnn, args.sac, args.critic_loss): (e, s) for e, s in jobs}
         for fut in cf.as_completed(futs):
             key = futs[fut]
             infos[key] = fut.result()
             print(f"done {key[0]} seed {key[1]}: {infos[key]['wall_s']:.1f} s", flush=True)
 
     import torch
+    from rsl_rl_tt.version_pin import RSL_RL_TAG
 
     summary: dict = {
-        "rsl_rl_tag": "v5.5.2",
+        "rsl_rl_tag": RSL_RL_TAG,
         "distribution": args.distribution,
         "std_type": args.std_type,
         "rnd": args.rnd,
         "symmetry": args.symmetry,
         "distillation": args.distill,
+        "sac": args.sac,
+        "critic_loss": args.critic_loss,
         "rnn": args.rnn,
         "torch": torch.__version__,
         "python": platform.python_version(),
@@ -166,7 +183,8 @@ def main() -> None:
             shutil.copyfile(src, out / env_name / f"seed{seed}.csv")
             rows = _read_metrics(src)
             curves[seed] = rows
-            per_seed[str(seed)] = {"iterations": info["iterations"], "wall_s": round(info["wall_s"], 1), "final_reward": _final_reward(rows), "first_reward": rows[0].get("Train/mean_reward")}
+            col = _reward_col(rows)
+            per_seed[str(seed)] = {"iterations": info["iterations"], "wall_s": round(info["wall_s"], 1), "final_reward": _final_reward(rows), "first_reward": rows[0].get(col)}
         finals = [v["final_reward"] for v in per_seed.values()]
         summary["envs"][env_name] = {
             "num_envs": infos[(env_name, args.seeds[0])]["num_envs"],

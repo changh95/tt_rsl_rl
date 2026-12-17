@@ -360,6 +360,8 @@ def run_update_pair(name, tmp_path, algorithm_over, warm_iterations=2, noise=4e-
     obs = env.get_observations()
     for _ in range(warm_iterations):  # so the normalizers, the learning rate and Adam's moments are no longer at their initial values
         obs = rollout_into_both(alg, ref_alg, env, obs, STEPS_PER_ITER)
+        if ref_alg.rnd is not None:
+            ref_alg.rnd.weight = alg.rnd.weight
         torch.manual_seed(1000)
         ref_alg.update()
         torch.manual_seed(1000)
@@ -367,20 +369,24 @@ def run_update_pair(name, tmp_path, algorithm_over, warm_iterations=2, noise=4e-
         if resync:
             resync_tt_from_ref(alg, ref_alg)
     obs = rollout_into_both(alg, ref_alg, env, obs, STEPS_PER_ITER)
+    if ref_alg.rnd is not None:
+        ref_alg.rnd.weight = alg.rnd.weight
     if resync:
         resync_tt_from_ref(alg, ref_alg)
     noisy = clone_upstream_alg(ref_alg)  # same weights, same Adam moments, same storage: only its gradients get noise
+    if noisy.rnd is not None:
+        noisy.rnd.weight = alg.rnd.weight
     add_grad_noise(noisy, noise)
     init = ref_params(ref_alg)
     init_rnd = ref_rnd_params(ref_alg) if ref_alg.rnd is not None else None
     obs_eval = ref_alg.storage.observations.flatten(0, 1)
     lr_before = alg.learning_rate
     torch.manual_seed(2000)
-    ref_loss = ref_alg.update()
+    ref_loss = ref_alg.update()[0]
     torch.manual_seed(2000)
-    noisy_loss = noisy.update()
+    noisy_loss = noisy.update()[0]
     torch.manual_seed(2000)
-    tt_loss = alg.update()
+    tt_loss = alg.update()[0]
     p_ref, p_tt, p_noisy = ref_params(ref_alg), tt_params(alg), ref_params(noisy)
     out = {"ref_loss": ref_loss, "noisy_loss": noisy_loss, "tt_loss": tt_loss, "lr": {"before": lr_before, "ref": ref_alg.learning_rate, "noisy": noisy.learning_rate, "tt": alg.learning_rate}}
     out["function"] = {"tt": function_deviation(p_tt, p_ref, init, ref_alg, obs_eval), "noisy_ref": function_deviation(p_noisy, p_ref, init, ref_alg, obs_eval)}

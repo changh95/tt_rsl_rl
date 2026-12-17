@@ -272,11 +272,12 @@ class TTDistillation(TraceMixin, Distillation):
         with self.timer.section("act.download_actions"):
             return ctx.download(out["action"], op="H-2")[:, : student.output_dim].contiguous()
 
-    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> dict[str, torch.Tensor]:
         """Upstream stores rewards and dones too, but a feed-forward student uses neither: the step's data (observations, teacher actions) is stored here."""
         pending, self._pending = self._pending, None
         assert pending is not None, "process_env_step() without a preceding act()"
         self.storage.add(pending["obs"], pending["teacher"])
+        return {"Training/mean_reward": rewards}
 
     def compute_returns(self, obs: TensorDict) -> None:
         """Nothing to compute: distillation has no return targets."""
@@ -361,7 +362,10 @@ class TTDistillation(TraceMixin, Distillation):
             diff = self.replica_max_diff()
             if diff != 0.0:
                 raise RuntimeError(f"the chips' replicas of the student differ (max abs diff {diff:.3e}) after update {self.num_updates}")
-        return {"behavior": loss}
+        stats_dict = {"Optimizer/learning_rate": self.learning_rate}
+        if self._raw_student.distribution is not None:
+            stats_dict["Model/mean_policy_std"] = float(self._raw_student.output_std.mean().item())
+        return {"behavior": loss}, stats_dict
 
     def replica_max_diff(self) -> float:
         """Largest absolute difference between any chip's copy and chip 0's: student parameters, Adam moments, normalizer statistics (0.0 = bit-identical)."""

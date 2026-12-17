@@ -39,7 +39,7 @@ def test_traced_training_is_bit_identical_to_eager(traced_mesh, name, std_type, 
         cols = ea[0].split(",")
         assert cols == ta[0].split(",")
         checked = 0
-        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Loss/learning_rate", "Policy/mean_std", "Train/mean_reward"):
+        for col in ("Loss/value", "Loss/surrogate", "Loss/entropy", "Optimizer/learning_rate", "Model/mean_policy_std", "Training/mean_reward"):
             if col not in cols:
                 continue
             k = cols.index(col)
@@ -49,7 +49,7 @@ def test_traced_training_is_bit_identical_to_eager(traced_mesh, name, std_type, 
         assert checked >= 4
         assert_state_equal(host_state(eager.alg), host_state(traced.alg), "eager vs traced")
         # the logged std is a real, state-dependent quantity (not the placeholder of the constructor)
-        mean_std = [float(r.split(",")[cols.index("Policy/mean_std")]) for r in ta[1:]]
+        mean_std = [float(r.split(",")[cols.index("Model/mean_policy_std")]) for r in ta[1:]]
         assert all(0.0 < s < 10.0 for s in mean_std) and len(set(mean_std)) > 1
     finally:
         release(traced)

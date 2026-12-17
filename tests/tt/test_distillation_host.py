@@ -30,7 +30,7 @@ def test_the_upstream_runner_distills_on_every_test_env(name, teachers, tmp_path
     spec = dataclasses.replace(REF_SPECS[name], num_envs=64, num_steps=8, iterations=2)
     runner, env, _ = build_distillation_runner(name, 0, str(tmp_path), teachers[name], spec=spec)
     alg = runner.alg
-    assert alg.teacher_loaded and runner.current_learning_iteration == 0  # an RL checkpoint: only the teacher, not the iteration
+    assert alg.teacher_loaded and runner.current_learning_iteration is None  # an RL checkpoint: only the teacher, not the iteration
     teacher_before = {k: v.clone() for k, v in alg._raw_teacher.state_dict().items()}
     runner.learn(num_learning_iterations=2)
     assert all(torch.equal(v, alg._raw_teacher.state_dict()[k]) for k, v in teacher_before.items()), "the teacher must not change"

@@ -66,7 +66,7 @@ def test_bf16_traced_training_is_bit_identical_to_eager(env_name, tmp_path):
     assert len(rows_e) == len(rows_t) == 4
     for a, b in zip(rows_e, rows_t):
         for col in a:
-            if col != "wall_s" and not col.startswith("Perf/"):
+            if col != "wall_s" and not col.startswith(("Perf/", "Performance/")):
                 assert a[col] == b[col], f"{env_name} iter {a['iteration']} {col}: eager {a[col]} vs traced {b[col]}"
     assert state_e["lr"] == state_t["lr"]
     for part in ("actor", "critic"):

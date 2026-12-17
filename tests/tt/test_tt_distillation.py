@@ -109,7 +109,7 @@ def test_the_runner_refuses_to_learn_without_a_teacher_and_logs_the_behavior_los
     cols = rows[0].split(",")
     losses = [float(r.split(",")[cols.index("Loss/behavior")]) for r in rows[1:]]
     assert len(losses) == 4 and all(0.0 < v < 1e3 for v in losses) and losses[-1] < losses[0], losses
-    assert "Policy/mean_std" in cols  # the student's std (a parameter that distillation never trains) is readable
+    assert "Model/mean_policy_std" in cols  # the student's std (a parameter that distillation never trains) is readable
     ctx = runner.alg.ctx
     host = ctx.host_ops.snapshot()["calls"]
     assert host.get("H-9") is None and set(host) <= {"H-1", "H-2", "H-3", "H-4", "H-5", "H-6", "H-8"}, host
@@ -161,6 +161,7 @@ def rollout_both(alg, ref_alg, env, obs):
             ref_alg.storage.add_transition(tr)
             tr.clear()
             alg.process_env_step(obs, rewards, dones, extras)
+        ref_alg.student(obs, stochastic_output=True)  # initialize student distribution for v6.1.0 update() stats_dict
     return obs
 
 
@@ -212,7 +213,7 @@ def test_update_matches_upstream_from_identical_state(tt_mesh, name, variant, te
             m.register_forward_hook(lambda mod, inp, out: out + 4e-3 * out.detach().pow(2).mean().sqrt() * torch.randn(out.shape, generator=g))
     init = ref_student_params(ref_alg._raw_student)
     obs_eval = ref_alg.storage.observations.flatten(0, 1).clone()
-    ref_loss, noisy_loss, tt_loss = ref_alg.update(), noisy.update(), alg.update()
+    ref_loss, noisy_loss, tt_loss = ref_alg.update()[0], noisy.update()[0], alg.update()[0]
     rep = compare(torch.tensor([tt_loss["behavior"]]), torch.tensor([ref_loss["behavior"]]), TOLERANCES["update_behavior_loss"], f"{name}/{variant} loss.behavior")
     rec(f"update {name}/{variant} loss", {"tt": tt_loss["behavior"], "ref": ref_loss["behavior"], "rel": rep.rel_fro})
     if alg.ctx.n_chips == 1:  # on several chips the logged loss is chip 0's local mean (like rank 0 of upstream's multi-GPU run), not the mean over all environments
@@ -341,4 +342,4 @@ def test_the_teacher_is_loaded_from_an_rl_checkpoint_and_nothing_else_changes(tt
         assert torch.equal(w, saved[f"mlp.{k}.weight"])
     for k, v in alg._raw_student.state_dict().items():
         assert torch.equal(v, fresh._raw_student.state_dict()[k]), f"the student changed by loading the teacher: {k}"
-    assert runner.current_learning_iteration == 0
+    assert runner.current_learning_iteration is None

@@ -49,7 +49,6 @@ CONFIGS = {
 def build(ctx, cfg, seed=0):
     torch.manual_seed(seed)
     cnn = CNN(**cfg)
-    cnn.init_weights()
     for m in cnn:
         if isinstance(m, torch.nn.Conv2d):
             m.bias.data.normal_(0.0, 0.1)

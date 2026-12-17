@@ -182,7 +182,7 @@ def test_training_through_the_bridge_reproduces_training_in_process(name, endpoi
     assert list(in_process[0]) == list(bridged[0])
     for a, b in zip(in_process, bridged):
         for col in a:
-            if col != "wall_s" and not col.startswith("Perf/"):  # wall-clock times and throughput differ by definition
+            if col != "wall_s" and not col.startswith(("Perf/", "Performance/")):  # wall-clock times and throughput differ by definition
                 assert a[col] == b[col], f"iteration {a['iteration']}: {col} {a[col]} (in process) vs {b[col]} (bridge)"
 
 
@@ -255,11 +255,12 @@ def test_tensorboard_run_converts_to_the_csv_layout_and_curves_compare(tmp_path)
     assert importlib.util.find_spec("tensorboard") is not None
     assert tb.convert(tmp_path / "tb", tmp_path / "gpu_like.csv") == 3
     rows = cmp_.load(str(tmp_path / "gpu_like.csv"))
-    assert [int(r["iteration"]) for r in rows] == [0, 1, 2] and "Train/mean_reward" in rows[0] and "Loss/value" in rows[0]
+    rew_col = "Training/mean_reward" if "Training/mean_reward" in rows[0] else "Train/mean_reward"
+    assert [int(r["iteration"]) for r in rows] == [0, 1, 2] and rew_col in rows[0] and "Loss/value" in rows[0]
     report = cmp_.compare([str(tmp_path / "gpu_like.csv")], [str(tmp_path / "gpu_like.csv")])
     assert report["passes"] and report["tt_mean"] == report["reference_mean"]  # a run is within the criterion of itself
     worse = tmp_path / "worse.csv"
-    worse.write_text("iteration,Train/mean_reward\n" + "\n".join(f"{i},{0.5 * r['Train/mean_reward']}" for i, r in enumerate(rows)) + "\n")
+    worse.write_text(f"iteration,{rew_col}\n" + "\n".join(f"{i},{0.5 * r[rew_col]}" for i, r in enumerate(rows)) + "\n")
     assert not cmp_.compare([str(tmp_path / "gpu_like.csv")], [str(worse)])["passes"]  # half the reward is outside the 5 % margin
 
 

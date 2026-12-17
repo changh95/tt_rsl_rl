@@ -1,0 +1,101 @@
+{
+  "rsl_rl_tag": "v6.1.0",
+  "distribution": "GaussianDistribution",
+  "std_type": "scalar",
+  "rnd": false,
+  "symmetry": false,
+  "distillation": false,
+  "sac": true,
+  "critic_loss": null,
+  "rnn": null,
+  "torch": "2.11.0+cpu",
+  "python": "3.10.12",
+  "machine": {
+    "cpu_count": 32,
+    "threads_per_run": 8,
+    "parallel_runs": 3,
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35"
+  },
+  "final_window_iterations": 10,
+  "total_wall_s": 139.4,
+  "envs": {
+    "cartpole": {
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "seeds": {
+        "0": {
+          "iterations": 200,
+          "wall_s": 30.1,
+          "final_reward": 479.30899999999997,
+          "first_reward": 3.75
+        },
+        "1": {
+          "iterations": 200,
+          "wall_s": 30.0,
+          "final_reward": 485.611,
+          "first_reward": 4.0
+        },
+        "2": {
+          "iterations": 200,
+          "wall_s": 29.6,
+          "final_reward": 487.89,
+          "first_reward": 6.2
+        }
+      },
+      "final_reward_mean": 484.27,
+      "final_reward_std": 3.6292424370199807
+    },
+    "pendulum": {
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "seeds": {
+        "0": {
+          "iterations": 200,
+          "wall_s": 29.3,
+          "final_reward": -188.43966495883464,
+          "first_reward": -15.880438715219498
+        },
+        "1": {
+          "iterations": 200,
+          "wall_s": 28.8,
+          "final_reward": -179.82136265575886,
+          "first_reward": -27.792655681862552
+        },
+        "2": {
+          "iterations": 200,
+          "wall_s": 29.1,
+          "final_reward": -182.3657813374996,
+          "first_reward": -16.47663064071765
+        }
+      },
+      "final_reward_mean": -183.5422696506977,
+      "final_reward_std": 3.615418575132446
+    },
+    "tracking12": {
+      "num_envs": 512,
+      "num_steps_per_env": 8,
+      "seeds": {
+        "0": {
+          "iterations": 300,
+          "wall_s": 77.3,
+          "final_reward": 161.79980500030518,
+          "first_reward": 1.1350243757478893
+        },
+        "1": {
+          "iterations": 300,
+          "wall_s": 78.0,
+          "final_reward": 163.73886798095702,
+          "first_reward": 0.9998487151331372
+        },
+        "2": {
+          "iterations": 300,
+          "wall_s": 77.0,
+          "final_reward": 167.20906016540528,
+          "first_reward": 1.0034471689300104
+        }
+      },
+      "final_reward_mean": 164.24924438222249,
+      "final_reward_std": 2.2376138203477716
+    }
+  }
+}

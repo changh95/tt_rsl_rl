@@ -475,11 +475,12 @@ class TTPPO(TraceMixin, PPO):
             self.tt_actor.reset_state(keep)
             self.tt_critic.reset_state(keep)
 
-    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> dict[str, torch.Tensor]:
         """Record one environment step on the device: upload (reward, done, time_out) in ONE tensor, bootstrap time-outs with V(s_t)."""
         ttnn = self.ctx.ttnn
         pending, self._pending = self._pending, None
         assert pending is not None, "process_env_step() without a preceding act()"
+        step_dict: dict[str, torch.Tensor] = {"Training/mean_reward": rewards}
         with self.timer.section("process_env_step"):
             intrinsic = None
             if self.rnd_tt is not None:
@@ -488,6 +489,9 @@ class TTPPO(TraceMixin, PPO):
                 with self.timer.section("process_env_step.rnd"):
                     intrinsic = self._rnd_reward(obs)
                     self.intrinsic_rewards = self.ctx.download(intrinsic, op="H-9")[:, 0].contiguous()  # for the runner's logging only (H-9)
+                    step_dict["Training/mean_reward"] = rewards + self.intrinsic_rewards
+                    step_dict["Rnd/mean_extrinsic_reward"] = rewards
+                    step_dict["Rnd/mean_intrinsic_reward"] = self.intrinsic_rewards
             self._proc_host = pack_step_scalars(rewards, dones, extras.get("time_outs"), out=self._proc_host)
             if self.trace_enabled and not self.storage.rnd_own:
                 # Traced path: ROW_MAJOR upload (no host tilize) + per-step trace writing directly into preallocated storage slot `step`.
@@ -504,7 +508,7 @@ class TTPPO(TraceMixin, PPO):
                     self._capture(key, lambda step=step, packed_rm=packed_rm, pending=pending, intrinsic=intrinsic: self._proc_graph(step, packed_rm, pending, intrinsic))
                 self.storage._steps.append(self.storage._slots[step])
                 self.storage.step += 1
-                return
+                return step_dict
             packed = self.ctx.upload(self._proc_host, op="H-1", batch_sharded=True)
             reward, done, time_out = packed[:, 0:1], packed[:, 1:2], packed[:, 2:3]
             if self.rnd_tt is not None:
@@ -516,6 +520,7 @@ class TTPPO(TraceMixin, PPO):
                 keep = ttnn.subtract(1.0, done)
                 self.tt_actor.reset_state(keep)
                 self.tt_critic.reset_state(keep)
+        return step_dict
 
     def _rnd_reward(self, obs: TensorDict) -> Any:
         """The intrinsic reward of one environment step (`TTRND`): stage the new observation and the step's scalars, run the reward graph (replayed from a trace when tracing is on: the first call
@@ -808,18 +813,25 @@ class TTPPO(TraceMixin, PPO):
         num_updates = self.num_learning_epochs * mb
         host = lambda t: float(ctx.download(t, op="H-5", batch_sharded=False)[0, 0])
         loss_dict = {k: host(self._acc("update.acc." + k)) / num_updates for k in self._loss_names()}
+        loss_dict["entropy"] = -loss_dict["entropy"]  # upstream v6.1.0 logs entropy_loss = -entropy.mean()
         self.learning_rate = host(self.lr_sched.lr)
         for group in self.optimizer.param_groups:  # keep the (unused) torch optimizer's lr in line for logging / checkpoints
             group["lr"] = self.learning_rate
         self._actor_stale = self._critic_stale = self._optimizer_stale = True
         self._refresh_std_mirror(from_device=True)
+        stats_dict: dict[str, float] = {
+            "Optimizer/learning_rate": self.learning_rate,
+            "Model/mean_policy_std": float(self._std_host.mean()),
+        }
+        if self.rnd is not None:
+            stats_dict["Rnd/rnd_weight"] = float(self.rnd.weight)
         st.clear()
         self._updates += 1
         if ctx.n_chips > 1 and self.replica_check_interval and self._updates % self.replica_check_interval == 0:
             diff = self.replica_max_diff()
             if diff != 0.0:
                 raise RuntimeError(f"the chips' replicas of the parameters / optimizer state / normalizer statistics differ (max abs diff {diff:.3e}) after update {self._updates}")
-        return loss_dict
+        return loss_dict, stats_dict
 
     def replica_max_diff(self) -> float:
         """Largest absolute difference between any chip's copy and chip 0's copy of everything that is replicated: parameters, Adam moments, normalizer

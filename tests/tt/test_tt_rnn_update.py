@@ -123,11 +123,11 @@ def run_pair(tmp_path, spec, algorithm_over, warm=2, noise=4e-3):
     batch = next(ref_alg.storage.recurrent_mini_batch_generator(1, 1))  # the whole rollout as one batch (all environments, padded trajectories, masks, saved hidden states)
     init = (state_of(ref_alg._raw_actor), state_of(ref_alg._raw_critic))
     torch.manual_seed(2000)
-    ref_loss = ref_alg.update()
+    ref_loss = ref_alg.update()[0]
     torch.manual_seed(2000)
-    noisy_loss = noisy.update()
+    noisy_loss = noisy.update()[0]
     torch.manual_seed(2000)
-    tt_loss = alg.update()
+    tt_loss = alg.update()[0]
     alg.sync_to_torch()
     f = lambda a, c: policy_and_value(a, c, ref_alg, batch)
     f_ref, f_tt, f_noisy, f_0 = f(state_of(ref_alg._raw_actor), state_of(ref_alg._raw_critic)), f(state_of(alg._raw_actor), state_of(alg._raw_critic)), f(state_of(noisy._raw_actor), state_of(noisy._raw_critic)), f(*init)

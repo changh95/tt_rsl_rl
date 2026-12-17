@@ -68,7 +68,7 @@ def test_ttppo_through_the_bridge_equals_ttppo_in_process(tt_mesh, name, tmp_pat
     assert len(local_rows) == len(bridged_rows) == 3
     for a, b in zip(local_rows, bridged_rows):
         for col in a:
-            if col != "wall_s" and not col.startswith("Perf/"):
+            if col != "wall_s" and not col.startswith(("Perf/", "Performance/")):
                 assert a[col] == b[col], f"iteration {a['iteration']}: {col}: {a[col]} (in process) vs {b[col]} (bridge)"
     for k in local_params:
         assert torch.equal(local_params[k], bridged_params[k]), f"parameter {k} differs between in-process and bridged training"

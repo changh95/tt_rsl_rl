@@ -13,7 +13,7 @@ import time
 import torch
 from dataclasses import dataclass
 
-from rsl_rl.runners import DistillationRunner, OnPolicyRunner
+from rsl_rl.runners import DistillationRunner, OffPolicyRunner, OnPolicyRunner
 from rsl_rl_tt.testing.envs import ENV_CLASSES, env_class, make_env
 
 CSV_LOGGER = {"class_name": "rsl_rl_tt.testing.csv_writer:CsvLogWriter"}
@@ -243,6 +243,101 @@ def train_distillation(env_name: str, seed: int, log_dir: str, teacher_ckpt: str
         torch.set_num_threads(num_threads)
     os.makedirs(log_dir, exist_ok=True)
     runner, _, spec = build_distillation_runner(env_name, seed, log_dir, teacher_ckpt, tt=tt, tt_cfg=tt_cfg, algorithm=algorithm, spec=spec)
+    n_it = iterations if iterations is not None else spec.iterations
+    t0 = time.time()
+    try:
+        runner.learn(num_learning_iterations=n_it, init_at_random_ep_len=True)
+    finally:
+        if tt and hasattr(runner.alg, "release_traces"):
+            runner.alg.release_traces()
+    return {"env": env_name, "seed": seed, "backend": "tt" if tt else "upstream-cpu", "iterations": n_it, "wall_s": time.time() - t0, "num_threads": torch.get_num_threads(), "num_envs": spec.num_envs, "num_steps": spec.num_steps}
+
+
+# ---- SAC (off-policy, Phase 8.7) -----------------------------------------------------------------------------------------------------------------
+_SAC_BASE = {
+    "class_name": "SAC",
+    "num_updates": 16,
+    "batch_size": 512,
+    "num_return_steps": 3,
+    "gamma": 0.98,
+    "tau": 0.02,
+    "actor_update_interval": 2,
+    "num_warmup_transitions": 2048,
+    "replay_buffer_capacity": 500_000,
+    "num_critics": 2,
+    "actor_learning_rate": 1.0e-3,
+    "critic_learning_rate": 1.0e-3,
+    "alpha_learning_rate": 1.0e-3,
+    "max_grad_norm": 1.0,
+    "optimizer": "adam",
+    "init_alpha": 0.05,
+    "critic_loss_type": "categorical",
+    "num_bins": 51,
+    "value_range": (-5.0, 5.0),
+    "reward_normalization": True,
+    "exploration_type": "held",
+}
+
+SAC_SPECS: dict[str, RefSpec] = {
+    "cartpole": RefSpec(num_envs=512, num_steps=8, iterations=200, hidden=(128, 128), algorithm={**_SAC_BASE, "gamma": 0.99}),
+    "pendulum": RefSpec(num_envs=512, num_steps=8, iterations=200, hidden=(128, 128), algorithm={**_SAC_BASE, "gamma": 0.95}),
+    "tracking12": RefSpec(
+        num_envs=512,
+        num_steps=8,
+        iterations=300,
+        hidden=(128, 128),
+        algorithm={**_SAC_BASE, "batch_size": 1024, "num_warmup_transitions": 4096},
+    ),
+}
+
+
+def make_sac_train_cfg(env_name: str, spec: RefSpec | None = None, logger: dict | None = CSV_LOGGER, critic_loss_type: str | None = None) -> dict:
+    spec = spec or SAC_SPECS[env_name]
+    alg = copy.deepcopy(spec.algorithm)
+    if critic_loss_type is not None:
+        alg["critic_loss_type"] = critic_loss_type
+    cfg = {
+        "num_steps_per_env": spec.num_steps,
+        "save_interval": 10_000,
+        "check_for_nan": True,
+        "obs_groups": copy.deepcopy(spec.obs_groups if spec.obs_groups is not None else env_class(env_name).obs_groups_cfg),
+        "actor": {
+            "class_name": "MLPModel",
+            "hidden_dims": list(spec.hidden),
+            "activation": "elu",
+            "obs_normalization": spec.obs_normalization,
+            "distribution_cfg": {"class_name": "SquashedGaussianDistribution", "init_std": 0.5, "action_range": (-1.0, 1.0)},
+        },
+        "critic": {
+            "class_name": "QMLPModel",
+            "hidden_dims": list(spec.hidden),
+            "activation": "elu",
+            "obs_normalization": spec.obs_normalization,
+        },
+        "algorithm": alg,
+    }
+    if logger is not None:
+        cfg["logger"] = dict(logger)
+    return cfg
+
+
+def build_sac_runner(env_name: str, seed: int, log_dir: str | None, *, spec: RefSpec | None = None, critic_loss_type: str | None = None, tt: bool = False, tt_cfg: dict | None = None):
+    spec = spec or SAC_SPECS[env_name]
+    torch.manual_seed(seed)
+    env = make_env(env_name, spec.num_envs, seed=seed, return_final_obs=True)
+    cfg = make_sac_train_cfg(env_name, spec, critic_loss_type=critic_loss_type)
+    if tt:
+        cfg["algorithm"]["class_name"] = "rsl_rl_tt.sac:TTSAC"
+        cfg["algorithm"]["tt_cfg"] = {"mesh_shape": test_mesh_shape(), **{k: v for k, v in (tt_cfg or {}).items() if k in ("trace", "math_fidelity", "dtype", "trace_region_size", "l1_small_size")}}
+    runner = OffPolicyRunner(env, cfg, log_dir=log_dir, device="cpu")
+    return runner, env, spec
+
+
+def train_sac(env_name: str, seed: int, log_dir: str, iterations: int | None = None, spec: RefSpec | None = None, num_threads: int | None = None, critic_loss_type: str | None = None, tt: bool = False, tt_cfg: dict | None = None) -> dict:
+    if num_threads is not None:
+        torch.set_num_threads(num_threads)
+    os.makedirs(log_dir, exist_ok=True)
+    runner, _, spec = build_sac_runner(env_name, seed, log_dir, spec=spec, critic_loss_type=critic_loss_type, tt=tt, tt_cfg=tt_cfg)
     n_it = iterations if iterations is not None else spec.iterations
     t0 = time.time()
     try:

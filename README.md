@@ -1,13 +1,13 @@
 # tt_rsl_rl — rsl_rl training on Tenstorrent Blackhole (TTNN)
 
 This repository ports the **training side of [rsl_rl](https://github.com/leggedrobotics/rsl_rl)** (rollout policy
-inference, rollout storage/GAE, and full PPO/Distillation updates) to Tenstorrent Blackhole using TTNN, as a plugin
-package (`rsl_rl_tt/`) injected into the **unmodified** upstream `OnPolicyRunner` / `DistillationRunner` through its
+inference, rollout storage/GAE, and full PPO / Distillation / SAC updates) to Tenstorrent Blackhole using TTNN, as a plugin
+package (`rsl_rl_tt/`) injected into the **unmodified** upstream `OnPolicyRunner` / `DistillationRunner` / `OffPolicyRunner` through its
 configuration. Environments (simulators) stay where they are (CPU or GPU).
 
 - **Based on:** [leggedrobotics/rsl_rl](https://github.com/leggedrobotics/rsl_rl) (BSD-3-Clause; upstream `LICENSE` retained).
   Full upstream history is preserved; remote `upstream` points to the original repository.
-- **Baseline tag:** `v5.5.2` — everything under `rsl_rl/` is byte-identical to this tag (enforced by a test); the TT
+- **Baseline tag:** `v6.1.0` — everything under `rsl_rl/` is byte-identical to this tag (enforced by a test); the TT
   implementation lives in `rsl_rl_tt/`.
 - **Status / log:** [`docs/porting/PROGRESS.md`](docs/porting/PROGRESS.md) · work order:
   [`docs/porting/BRIEF.md`](docs/porting/BRIEF.md) · decisions: [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md)
@@ -32,8 +32,8 @@ configuration. Environments (simulators) stay where they are (CPU or GPU).
 | 8.5 | Post-v1: `RNNModel` (GRU, LSTM) with hand-written BPTT on device | **done** (`phase-8-5-done`): 1 chip, `1×2`, `2×4` (6.2–6.8× vs CPU at 4096 envs) |
 | 0-b | Per-host device isolation + Host A (Desktop RTX 5090 + Blackhole p150a) bring-up | **done on Host A** (`phase-0b-done`): `ttnn 0.81.1` verified on KMD 2.12 / FW 19.15; Host B (QuietBox2) pending |
 | Perf | Quick-win + v2 optimizations (Split-K `dW`, `core_grid`, traced `process_env_step` & `update.prep`, collapsed `PPOLosses`, opt-in `bfloat16` + `device_rng`, ADR-0008) | **done** (merged to `main`): **1.32–1.61×** exact fp32 and **2.14–2.72×** opt-in bf16 on p150a (**710k steps/s** on 1 chip) |
-| 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): 329 device + 23 trace + 482 host tests green, `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
-| 8.7 | Post-v1: `SAC` | planned (upstream `rsl_rl` bump approved for Phase 8.7) |
+| 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
+| 8.7 | Post-v1: `SAC` / FlashSAC (`TTSAC`, `OffPolicyRunner`, `SquashedGaussianDistribution`, `QMLPModel`, MSE & C51 categorical) | **done on 1 chip** (`phase-8-7-done`): upstream `v6.1.0`, **5.6–7.4×** vs CPU at Isaac scale, traced == eager bit for bit, 3-seed e2e PASS (`cartpole`/`pendulum`/`tracking12`), checkpoints + JIT/ONNX; multi-chip pending Host B |
 
 ## Performance highlights (traced fp32 HiFi4, algorithm time per iteration, 24 steps × `num_envs`)
 
@@ -69,7 +69,7 @@ Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `new
 3. **Run tests** (all device jobs go exclusively through `scripts/tt_run.sh`, which enforces private `/dev/tenstorrent` namespace masking, exclusive `flock`, and timeouts):
    ```bash
    source .venv/bin/activate
-   pytest tests/tt -q                                                         # host-only suite (482 tests, no device)
+   pytest tests/tt -q                                                         # host-only suite (499 tests, no device)
    scripts/tt_run.sh --chips 0 --timeout 180 -- python -m pytest -m tt tests/tt/test_smoke_device.py -q
    scripts/run_phase8_final.sh                                                # full Phase 8 device verification chain
    ```

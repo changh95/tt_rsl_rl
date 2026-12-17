@@ -307,6 +307,26 @@ networks gain little (1.7x) while the CPU's cost grows with the batch (6 s). The
 * Wall time per 100-iteration run (3 seeds): TT traced **351.8 s** (~3.51 s/iter: collection 0.35 s, update 3.16 s) vs upstream CPU **81.7 s** (~0.82 s/iter) — **0.23x** (slower than CPU at this small size).
 * Why: `TTCNN` implements Conv2d via exact 3-bf16 im2col gathers (`ttnn.embedding` x 9 kernel offsets per layer forward + 9 adjoint gathers backward) for exact fp32 parity; at 8x8 images / 8 channels the gather+recombine overhead dominates the tiny matmuls. Native `ttnn.conv2d` is the future speed lever once fp32/bf16 parity is studied. End-to-end learning parity passes cleanly (500.0 vs 500.0 +- 0.0 across all 3 seeds).
 
+## 7h. Soft Actor-Critic (`TTSAC` / FlashSAC, Phase 8.7, post-v1)
+
+Isaac-scale asymmetric `tracking12` (`obs_a=36`, `obs_c=84`, `act=12`, actor `[512, 256, 128]` + 2× online & 2× target critics `[512, 256, 128]`, `num_envs=1024`, `num_steps=8`, `batch_size=2048`, `num_updates=16`, `actor_update_interval=2`, `K=101` bins for C51 categorical), Desktop p150a (1 chip) vs upstream CPU (Ryzen 9 7950X, 16 threads):
+
+| Mode | Critic loss | `update()` (16 grad steps) | ms / grad step | Full iteration (incl. CPU env) | vs CPU `update()` | Trace speedup |
+|---|---|---:|---:|---:|---:|---:|
+| Upstream CPU (16T) | MSE | 565.5 ms | 35.34 ms | 571.3 ms | 1.0× | — |
+| TT p150a fp32 eager | MSE | 487.2 ms | 30.45 ms | 512.9 ms | 1.2× | 1.0× |
+| **TT p150a fp32 traced** | **MSE** | **85.1 ms** | **5.32 ms** | **112.1 ms** | **6.6×** | **5.7×** |
+| **TT p150a bf16 traced** | **MSE** | **75.9 ms** | **4.74 ms** | **97.2 ms** | **7.4×** | **6.5×** |
+| Upstream CPU (16T) | Categorical (K=101) | 608.0 ms | 38.00 ms | 640.8 ms | 1.0× | — |
+| TT p150a fp32 eager | Categorical (K=101) | 567.3 ms | 35.46 ms | 593.2 ms | 1.1× | 1.0× |
+| **TT p150a fp32 traced** | **Categorical (K=101)** | **108.4 ms** | **6.78 ms** | **131.4 ms** | **5.6×** | **5.2×** |
+| **TT p150a bf16 traced** | **Categorical (K=101)** | **96.4 ms** | **6.03 ms** | **123.5 ms** | **6.3×** | **6.2×** |
+
+End-to-end 3-seed FlashSAC (`categorical`, `K=51`, `hidden=[128, 128]`, `num_envs=512`, `num_updates=16`, `batch_size=512/1024`, traced fp32, `docs/porting/tt_runs_sac/` vs `docs/porting/golden_sac/`):
+* `cartpole` (200 iters): TT **480.96** (`11.8 s/seed`) vs CPU **484.27 ± 3.63** (`29.9 s/seed`) — **PASS**, **2.5× faster**
+* `pendulum` (200 iters): TT **-182.62** (`11.8 s/seed`) vs CPU **-183.54 ± 3.62** (`29.1 s/seed`) — **PASS**, **2.5× faster**
+* `tracking12` (300 iters, asymmetric): TT **166.42** (`21.2 s/seed`) vs CPU **164.25 ± 2.24** (`77.4 s/seed`) — **PASS**, **3.65× faster**
+
 ## 8. Reproduce
 
 ```bash
