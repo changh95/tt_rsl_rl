@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""Render a G1-style 3-stage side-by-side ANYmal-D stairs progression video & GIF in Isaac Sim 6.2 RTX.
+"""Render a G1-style 3-stage side-by-side SWARM progression video & GIF of ANYmal-D robots on 3D stairs in Isaac Sim 6.2 RTX.
 
-Uses the checkpoints saved during Blackhole p150a PPO training (`.run/anymal_stairs/run_1024_stairs/model_*.pt`) and
-replays them deterministically in unmodified Isaac Lab 3.0 (`Isaac-Velocity-Rough-AnymalD`, stairs-only terrain) on
-scripted velocity commands:
+Replays checkpoints from Blackhole p150a PPO training (`.run/anymal_stairs/run_1024_stairs/model_*.pt`) on a 10x10
+grid of 100 parallel ANYmal-D robots climbing 3D pyramid stairs simultaneously in unmodified Isaac Lab 3.0 + Isaac Sim
+6.2 RTX, with live swarm episode-return strips and the full 3-plot training dashboard:
 
   1) Fast headless checkpoint tracking-error evaluation (RTX 5090 Newton, no Kit):
      OMNI_KIT_ACCEPT_EULA=YES .run/IsaacLab/.venv/bin/python scripts/render_anymal_demo.py \
        --eval-tracking-dir .run/anymal_stairs/run_1024_stairs \
        --tracking-out docs/porting/demo_anymal_stairs/tracking_error.json
 
-  2) 3-stage RTX side-by-side video + GIF + preview (single headless Kit session):
+  2) 3-stage 100-robot swarm RTX side-by-side video + GIF + preview (single headless Kit session):
      OMNI_KIT_ACCEPT_EULA=YES .run/IsaacLab/.venv/bin/python scripts/render_anymal_demo.py \
        --checkpoints .run/anymal_stairs/run_1024_stairs/model_0.pt \
-                     .run/anymal_stairs/run_1024_stairs/model_100.pt \
+                     .run/anymal_stairs/run_1024_stairs/model_350.pt \
                      .run/anymal_stairs/run_1024_stairs/model_1499.pt \
        --metrics docs/porting/demo_anymal_stairs/metrics.csv \
        --tracking docs/porting/demo_anymal_stairs/tracking_error.json \
@@ -28,6 +28,7 @@ import argparse
 import contextlib
 import csv
 import json
+import math
 import re
 import sys
 import time
@@ -36,7 +37,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-# (vx, vy, yaw_rate), seconds — 20 s four-phase scripted velocity command schedule over continuous pyramid stairs
+# (vx, vy, yaw_rate), seconds — 20 s four-phase scripted velocity command schedule over 3D pyramid stairs
 SCHEDULE: list[tuple[tuple[float, float, float], float]] = [
     ((0.6, 0.0, 0.0), 6.0),
     ((0.7, 0.0, 0.45), 5.0),
@@ -79,30 +80,44 @@ def iteration_of(checkpoint: str) -> int:
 def label_of(checkpoint: str) -> str:
     it = iteration_of(checkpoint)
     if checkpoint == "random" or it == 1:
-        return "iteration 1 (untrained)"
+        return "iter 1 (untrained)"
     return f"iteration {it}"
 
 
-def configure_stairs_env(env_cfg, *, num_envs: int, step_height: float, debug_vis: bool, seed: int) -> None:
-    """Configure Isaac-Velocity-Rough-AnymalD with deterministic pyramid stairs (9 cm steps, 0.81 m staircase)."""
+def configure_stairs_env(
+    env_cfg,
+    *,
+    num_envs: int,
+    step_height: float,
+    debug_vis: bool,
+    seed: int,
+    grid_side: int | None = None,
+    tile_size: float = 5.5,
+) -> None:
+    """Configure Isaac-Velocity-Rough-AnymalD with an endless grid of 3D pyramid stairs (1 robot per pyramid)."""
+    side = grid_side or max(3, math.ceil(math.sqrt(num_envs)))
     env_cfg.scene.num_envs = num_envs
     env_cfg.seed = seed
     env_cfg.episode_length_s = 25.0
 
-    # Pure pyramid stairs terrain: small top platform & minimal border so robot spends almost the entire 20 s on 3D stairs
+    # Pure 3D pyramid stairs grid: 1 robot per pyramid center, no curriculum re-clumping onto one half
     tg = env_cfg.scene.terrain.terrain_generator
     st_cfg = tg.sub_terrains["pyramid_stairs"]
     st_cfg.proportion = 1.0
     st_cfg.step_height_range = (step_height, step_height)
-    st_cfg.step_width = 0.30
-    st_cfg.platform_width = 1.8
-    st_cfg.border_width = 0.4
+    st_cfg.step_width = 0.28
+    st_cfg.platform_width = 1.7
+    st_cfg.border_width = 0.25
     tg.sub_terrains = {"pyramid_stairs": st_cfg}
     tg.curriculum = False
     tg.difficulty_range = (0.5, 0.5)
-    tg.num_rows = 3
-    tg.num_cols = 3
-    tg.size = (10.0, 10.0)
+    tg.num_rows = side
+    tg.num_cols = side
+    tg.size = (tile_size, tile_size)
+
+    # Disable terrain_levels curriculum so robots stay evenly distributed across all rows & columns
+    if hasattr(env_cfg, "curriculum") and hasattr(env_cfg.curriculum, "terrain_levels"):
+        env_cfg.curriculum.terrain_levels = None
 
     # Scripted commands (no random heading override or mid-episode resampling)
     cmd = env_cfg.commands.base_velocity
@@ -112,13 +127,13 @@ def configure_stairs_env(env_cfg, *, num_envs: int, step_height: float, debug_vi
     cmd.resampling_time_range = (1000.0, 1000.0)
     cmd.debug_vis = debug_vis
 
-    # Disable random pushes and spawn deterministically at center facing +x (toward stairs)
+    # Disable random pushes; gentle spawn jitter around each pyramid's top platform center facing +x
     if hasattr(env_cfg.events, "push_robot"):
         env_cfg.events.push_robot = None
     if hasattr(env_cfg.events, "base_external_force_torque"):
         env_cfg.events.base_external_force_torque = None
     if hasattr(env_cfg.events, "reset_base") and env_cfg.events.reset_base is not None:
-        env_cfg.events.reset_base.params["pose_range"] = {"x": (0.0, 0.0), "y": (0.0, 0.0), "yaw": (0.0, 0.0)}
+        env_cfg.events.reset_base.params["pose_range"] = {"x": (-0.15, 0.15), "y": (-0.15, 0.15), "yaw": (-0.06, 0.06)}
         env_cfg.events.reset_base.params["velocity_range"] = {
             "x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0),
             "roll": (0.0, 0.0), "pitch": (0.0, 0.0), "yaw": (0.0, 0.0),
@@ -126,9 +141,16 @@ def configure_stairs_env(env_cfg, *, num_envs: int, step_height: float, debug_vi
     if hasattr(env_cfg.events, "reset_robot_joints") and env_cfg.events.reset_robot_joints is not None:
         env_cfg.events.reset_robot_joints.params["position_range"] = (1.0, 1.0)
         env_cfg.events.reset_robot_joints.params["velocity_range"] = (0.0, 0.0)
-    # Remove observation noise for crisp deterministic evaluation
     if hasattr(env_cfg, "observations") and hasattr(env_cfg.observations, "policy"):
         env_cfg.observations.policy.enable_corruption = False
+
+
+def assign_uniform_grid_origins(raw_env, num_envs: int) -> None:
+    """Assign each environment uniquely to one pyramid tile center (eliminating random pile-ups and empty tiles)."""
+    terrain = raw_env.unwrapped.scene.terrain
+    grid_origins = terrain.terrain_origins.reshape(-1, 3)
+    assert grid_origins.shape[0] >= num_envs, f"need >= {num_envs} tiles, got {grid_origins.shape[0]}"
+    terrain.env_origins.copy_(grid_origins[:num_envs])
 
 
 def set_velocity_command(env, cmd: tuple[float, float, float]) -> None:
@@ -144,7 +166,7 @@ def load_policy_into_runner(runner, checkpoint: str, device: str):
     return runner.get_inference_policy(device=device)
 
 
-def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, step_height: float = 0.11, seed: int = 7) -> None:
+def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, step_height: float = 0.085, seed: int = 7) -> None:
     """Headless Newton evaluation of all saved checkpoints in `directory` on the exact video stairs & command schedule."""
     import warp as wp
 
@@ -182,6 +204,7 @@ def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, st
         agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed)
         raw_env = create_isaaclab_env("Isaac-Velocity-Rough-AnymalD", env_cfg, ns, convert_marl_to_single_agent=False)
         cleanup.callback(lambda: close_env(raw_env))
+        assign_uniform_grid_origins(raw_env, num_envs)
         env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
         dt = float(raw_env.unwrapped.step_dt)
         runner = OnPolicyRunner(env, to_dict(agent_cfg), log_dir=None, device=agent_cfg.device)
@@ -191,7 +214,7 @@ def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, st
         for ck in found:
             t0 = time.perf_counter()
             policy = load_policy_into_runner(runner, str(ck), device=agent_cfg.device)
-            obs, _ = raw_env.reset(seed=seed)
+            raw_env.reset(seed=seed)
             obs = env.get_observations()
             lin_err, yaw_err, falls, count = 0.0, 0.0, 0, 0
             with torch.inference_mode():
@@ -213,7 +236,6 @@ def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, st
                             lin_err += float(torch.linalg.vector_norm(cmd_xy - v_b, dim=1).sum().item())
                             yaw_err += float((cmd_wz - w_b).abs().sum().item())
                             count += int(ok.sum().item())
-                        # Count non-timeout terminations (falls / base_contact)
                         to = extras.get("time_outs", torch.zeros_like(dones))
                         falls += int((dones.bool() & ~to.bool()).sum().item())
             it = iteration_of(ck.name)
@@ -235,7 +257,7 @@ def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, st
             )
 
     payload = {
-        "task": f"Isaac-Velocity-Rough-AnymalD (pyramid_stairs, step_height={step_height:.2f}m)",
+        "task": f"Isaac-Velocity-Rough-AnymalD (pyramid_stairs swarm, step_height={step_height:.3f}m)",
         "schedule": [{"vx": c[0], "vy": c[1], "yaw_rate": c[2], "seconds": sec} for c, sec in SCHEDULE],
         "policy": "deterministic",
         "points": points,
@@ -246,17 +268,16 @@ def eval_tracking_curve(directory: str, out_json: str, *, num_envs: int = 64, st
 
 
 # ---- G1-style drawing helpers -----------------------------------------------------------------------------------------------------
-def episode_returns(trace: dict) -> np.ndarray:
-    out, acc = np.zeros(len(trace["rewards"])), 0.0
-    for i, (r, d) in enumerate(zip(trace["rewards"], trace["dones"])):
-        acc += r
-        out[i] = acc
-        if d:
-            acc = 0.0
-    return out
-
-
-def draw_return_strip(trace: dict, cum: np.ndarray, step: int, size: tuple[int, int], span: tuple[float, float], color: tuple[int, int, int]) -> np.ndarray:
+def draw_swarm_return_strip(
+    mean_ret: np.ndarray,
+    step_falls: np.ndarray,
+    step: int,
+    size: tuple[int, int],
+    span: tuple[float, float],
+    color: tuple[int, int, int],
+    num_envs: int,
+) -> np.ndarray:
+    """Live mean episode return across the swarm up to `step`, with subtle red ticks on steps where robots fell."""
     from PIL import Image, ImageDraw, ImageFont
 
     h, w = size
@@ -264,28 +285,27 @@ def draw_return_strip(trace: dict, cum: np.ndarray, step: int, size: tuple[int, 
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default(size=max(10, h // 6))
     left, right, top, bottom = 8, w - 8, 18 + h // 8, h - 6
-    total = len(cum)
+    total = len(mean_ret)
     lo, hi = span
     ys = lambda v: bottom - (v - lo) / max(hi - lo, 1e-9) * (bottom - top)
     xs = lambda i: left + (i + 1) / total * (right - left)
     draw.line([(left, ys(0.0)), (right, ys(0.0))], fill=(70, 76, 90), width=1)
     draw.rectangle([left, top, right, bottom], outline=(50, 56, 70))
-    start = 0
-    for i in range(step + 1):
-        if trace["dones"][i] or i == step:
-            if i > start:
-                draw.line([(xs(j), ys(cum[j])) for j in range(start, i + 1)], fill=color, width=2)
-            if trace["dones"][i] and i < total - 1:
-                draw.line([(xs(i), bottom), (xs(i), bottom - 6)], fill=(235, 90, 90), width=2)
-            start = i + 1
-    draw.text((left, 2), "return of this episode", fill=(200, 205, 215), font=font)
-    val = f"{cum[step]:.2f}"
+    if step > 0:
+        pts = [(xs(j), ys(float(mean_ret[j]))) for j in range(step + 1)]
+        draw.line(pts, fill=color, width=2)
+    for j in range(step + 1):
+        if step_falls[j] > 0:
+            tick_h = min(10, 3 + int(step_falls[j]))
+            draw.line([(xs(j), bottom), (xs(j), bottom - tick_h)], fill=(235, 90, 90), width=1)
+    draw.text((left, 2), f"mean episode return ({num_envs} robots)", fill=(200, 205, 215), font=font)
+    val = f"{mean_ret[step]:+.2f}"
     draw.text((right - draw.textlength(val, font=font), 2), val, fill=color, font=font)
     return np.asarray(img)
 
 
 def curve_strip(metrics_csv: str, checkpoints: list[str], size: tuple[int, int], tracking_json: str) -> np.ndarray:
-    """Exact G1-style dark 3-plot + legend strip under the 3 video panels."""
+    """Exact G1-style dark 3-plot + legend strip under the 3 swarm video panels."""
     import textwrap
     import matplotlib
 
@@ -351,7 +371,7 @@ def curve_strip(metrics_csv: str, checkpoints: list[str], size: tuple[int, int],
     ax.set_ylim(0, max(max(p["lin_vel_error"], p["yaw_rate_error"]) for p in points) * 1.12)
     ax.legend(loc="lower left", fontsize=6.5, facecolor=bg, edgecolor=grid, labelcolor=fg, framealpha=0.9, borderpad=0.4)
     stages(ax, {p["iteration"]: p["lin_vel_error"] for p in points})
-    heading(0, "velocity tracking error (on stairs)", "length of (command - actual vel) / |yaw rate error|:", "64 robots, video stairs & commands, 20 s")
+    heading(0, "velocity tracking error (on stairs)", "length of (command - actual vel) / |yaw rate error|:", "64 parallel robots, video stairs & commands, 20 s")
 
     # (2) Critic value loss (log-log)
     rows = [{k: (float(v) if v != "" else None) for k, v in r.items()} for r in csv.DictReader(open(metrics_csv))]
@@ -365,7 +385,7 @@ def curve_strip(metrics_csv: str, checkpoints: list[str], size: tuple[int, int],
     stages(ax, dict(smooth))
     heading(1, "value loss (the critic's estimate)", "PPO value loss on Blackhole p150a (bf16), log scale", "(bold: 9-iteration trailing mean)")
 
-    # (3) Stacked reward terms per second (Isaac Lab Episode_Reward/* are already per-second rates)
+    # (3) Stacked reward terms per second
     terms = list(REWARD_WEIGHTS)
     valid = [r for r in rows if all(r.get(f"Episode_Reward/{t}") is not None for t in terms)]
     xs = [int(r["iteration"]) + 1 for r in valid]
@@ -399,7 +419,7 @@ def curve_strip(metrics_csv: str, checkpoints: list[str], size: tuple[int, int],
     stages(ax, dict(zip(xs, net)))
     heading(2, "reward the actor-critic maximises", "per second of episode time (mean of 9 iterations): rewards above zero,", "penalties below zero, the net reward is the white line")
 
-    # Legend on the right (matching G1)
+    # Legend on the right
     x0, y = 1136, 1 - 11 / h
     fig.text(x0 / w, y, "reward terms (weight, per second)", color=fg, fontsize=7.5, fontweight="bold", va="center")
     y -= 16 / h
@@ -415,9 +435,9 @@ def curve_strip(metrics_csv: str, checkpoints: list[str], size: tuple[int, int],
     fig.text(
         x0 / w,
         y - 2 / h,
-        "1,024 parallel ANYmal-D robots on RTX 5090 (Newton)\n"
+        "1,024 parallel ANYmal-D robots trained on RTX 5090\n"
         "PPO bf16 on 1x Blackhole p150a (72 ms/iter, 12.7 min)\n"
-        "stair curriculum 0.0 -> 3.28; base contact ends episode",
+        "stair curriculum 0.0 -> 3.28; 100-robot swarm shown above",
         color=dim,
         fontsize=6.0,
         va="top",
@@ -443,10 +463,10 @@ def write_video(frames: list[np.ndarray], path: str, fps: float) -> None:
     for f in frames:
         writer.append_data(f)
     writer.close()
-    print(f"wrote {path}: {len(frames)} frames at {fps:.2f} fps = {len(frames) / fps:.1f} s, {Path(path).stat().st_size / 1e6:.2f} MB")
+    print(f"wrote {path}: {len(frames)} frames at {fps:.2f} fps = {len(frames) / fps:.1f} s, {Path(path).stat().st_size / 1e6:.2f} MB", flush=True)
 
 
-def write_gif(frames: list[np.ndarray], path: str, real_time_fps: float, width: int = 720, every: int = 5, colors: int = 64) -> None:
+def write_gif(frames: list[np.ndarray], path: str, real_time_fps: float, width: int = 600, every: int = 6, colors: int = 48) -> None:
     from PIL import Image
 
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -456,12 +476,13 @@ def write_gif(frames: list[np.ndarray], path: str, real_time_fps: float, width: 
         h_new = round(width * img.height / img.width)
         images.append(img.resize((width, h_new), Image.LANCZOS).convert("P", palette=Image.ADAPTIVE, colors=colors))
     images[0].save(path, save_all=True, append_images=images[1:], duration=int(round(1000 * every / real_time_fps)), loop=0, optimize=True)
-    print(f"wrote {path}: {len(images)} frames, {Path(path).stat().st_size / 1e6:.2f} MB")
+    print(f"wrote {path}: {len(images)} frames, {Path(path).stat().st_size / 1e6:.2f} MB", flush=True)
 
 
 def render_progression(
     checkpoints: list[str],
     *,
+    num_envs: int = 100,
     metrics: str,
     tracking: str,
     video: str | None,
@@ -469,10 +490,10 @@ def render_progression(
     preview: str | None,
     size: tuple[int, int] = (352, 480),
     fps: int = 25,
-    step_height: float = 0.11,
+    step_height: float = 0.085,
     seed: int = 7,
 ) -> None:
-    """Render 3 checkpoints sequentially in ONE headless Isaac Sim 6.2 RTX session, then composite G1-style."""
+    """Render 3 checkpoints on a `num_envs`-robot stair-climbing swarm in ONE headless Isaac Sim 6.2 RTX session."""
     import warp as wp
 
     wp.config.enable_backward = False
@@ -488,11 +509,11 @@ def render_progression(
 
     h, w = size
     env_cfg, agent_cfg = resolve_task_config("Isaac-Velocity-Rough-AnymalD", "rsl_rl_cfg_entry_point")
-    configure_stairs_env(env_cfg, num_envs=1, step_height=step_height, debug_vis=True, seed=seed)
+    configure_stairs_env(env_cfg, num_envs=num_envs, step_height=step_height, debug_vis=False, seed=seed, tile_size=5.5)
 
-    # Headless Isaac Sim 6.2 RTX viewport at exact panel size (W=480, H=352)
-    cam_offset = np.array([-2.3, -2.7, 1.70], dtype=float)
-    look_offset = np.array([0.45, 0.0, 0.0], dtype=float)
+    # Elevated 3/4 aerial camera pitched down ~35 deg over the center of the 10x10 pyramid-stairs swarm (no sky border!)
+    cam_offset = np.array([-8.2, -8.8, 7.6], dtype=np.float64)
+    look_offset = np.array([2.2, 1.8, -0.6], dtype=np.float64)
     kit_cfg = KitVisualizerCfg(
         headless=True,
         origin_type="world",
@@ -505,7 +526,7 @@ def render_progression(
 
     ns = argparse.Namespace(
         task="Isaac-Velocity-Rough-AnymalD",
-        num_envs=1,
+        num_envs=num_envs,
         device="cuda:0",
         headless=True,
         frontend="torch",
@@ -518,7 +539,8 @@ def render_progression(
     )
 
     panels: list[list[np.ndarray]] = []
-    traces: list[dict] = []
+    mean_returns: list[np.ndarray] = []
+    falls_per_step: list[np.ndarray] = []
     font = ImageFont.load_default(size=max(11, h // 22))
 
     with launch_simulation(env_cfg, ns), contextlib.ExitStack() as cleanup:
@@ -526,6 +548,7 @@ def render_progression(
         agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, installed)
         raw_env = create_isaaclab_env("Isaac-Velocity-Rough-AnymalD", env_cfg, ns, convert_marl_to_single_agent=False)
         cleanup.callback(lambda: close_env(raw_env))
+        assign_uniform_grid_origins(raw_env, num_envs)
         env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
         dt = float(raw_env.unwrapped.step_dt)
         skip = max(1, round(1.0 / (fps * dt)))
@@ -535,9 +558,9 @@ def render_progression(
         viz = raw_env.unwrapped.sim._visualizers[0]
 
         def update_smooth_cam(cam_origin: np.ndarray) -> None:
-            eye = tuple(float(v) for v in (cam_origin + cam_offset))
-            target = tuple(float(v) for v in (cam_origin + look_offset))
-            viz.set_camera_view(eye, target)
+            eye = np.asarray(cam_origin + cam_offset, dtype=np.float64)
+            target = np.asarray(cam_origin + look_offset, dtype=np.float64)
+            viz.set_camera_view(tuple(float(v) for v in eye), tuple(float(v) for v in target))
             try:
                 from isaaclab_physx.renderers.kit_viewport_utils import set_kit_renderer_camera_view
 
@@ -547,82 +570,99 @@ def render_progression(
 
         for idx, ck in enumerate(checkpoints):
             label = label_of(ck)
-            print(f"rendering panel {idx + 1}/{len(checkpoints)}: {label} ({ck})", flush=True)
+            it = iteration_of(ck)
+            stochastic_untrained = (ck == "random" or it == 1)
+            print(f"rendering swarm panel {idx + 1}/{len(checkpoints)}: {label} ({num_envs} robots, {'stochastic' if stochastic_untrained else 'deterministic'})", flush=True)
             policy = load_policy_into_runner(runner, ck, device=agent_cfg.device)
             raw_env.reset(seed=seed)
             set_velocity_command(env, SCHEDULE[0][0])
             raw_env.unwrapped.observation_manager.compute()
             obs = env.get_observations()
-            cam_origin = robot.data.root_pos_w[0].detach().cpu().numpy().astype(float)
+            pos0 = robot.data.root_pos_w.torch.detach().cpu().numpy().astype(np.float64)
+            cam_origin = pos0.mean(axis=0)
             update_smooth_cam(cam_origin)
-            # Warm up RTX frames so first captured frame has clean lighting
             for _ in range(4):
                 _ = viz.render_rgb_array()
 
             frames_k: list[np.ndarray] = []
-            rewards_k: list[float] = []
-            dones_k: list[bool] = []
-            falls = 0
+            ep_acc = torch.zeros(num_envs, device=agent_cfg.device, dtype=torch.float32)
+            mean_ret_k: list[float] = []
+            step_falls_k: list[int] = []
+            total_falls = 0
             t = 0
             with torch.inference_mode():
                 for cmd, sec in SCHEDULE:
                     n_steps = int(round(sec / dt))
                     for _ in range(n_steps):
                         set_velocity_command(env, cmd)
-                        actions = policy(obs)
-                        obs, rew, done, extras = env.step(actions)
-                        r_val = float(rew[0].item())
-                        d_val = bool(done[0].item())
-                        to_val = bool(extras.get("time_outs", torch.zeros_like(done))[0].item())
-                        rewards_k.append(r_val)
-                        dones_k.append(d_val)
-                        if d_val and not to_val:
-                            falls += 1
-                        pos = robot.data.root_pos_w[0].detach().cpu().numpy().astype(float)
-                        if d_val:
-                            cam_origin = pos.copy()
+                        if stochastic_untrained:
+                            actions = runner.alg.actor(obs, stochastic_output=True)
                         else:
-                            cam_origin = 0.85 * cam_origin + 0.15 * pos
+                            actions = policy(obs)
+                        obs, rew, done, extras = env.step(actions)
+                        ep_acc += rew
+                        mean_ret_k.append(float(ep_acc.mean().item()))
+                        d_mask = done.bool()
+                        to_mask = extras.get("time_outs", torch.zeros_like(done)).bool()
+                        f_now = int((d_mask & ~to_mask).sum().item())
+                        total_falls += f_now
+                        step_falls_k.append(f_now)
+                        if d_mask.any():
+                            ep_acc[d_mask] = 0.0
+
+                        pos = robot.data.root_pos_w.torch.detach().cpu().numpy().astype(np.float64)
+                        cam_origin = 0.92 * cam_origin + 0.08 * pos.mean(axis=0)
                         if t % skip == 0:
                             update_smooth_cam(cam_origin)
                             rgb = viz.render_rgb_array()
                             if rgb.shape[0] != h or rgb.shape[1] != w:
                                 rgb = np.asarray(Image.fromarray(rgb).resize((w, h), Image.BILINEAR))
                             img = Image.fromarray(rgb)
-                            # Subtle translucent top header bar so white/yellow text is sharp over bright stairs
-                            overlay = Image.new("RGBA", (w, 46), (16, 20, 28, 170))
+                            overlay = Image.new("RGBA", (w, 46), (16, 20, 28, 175))
                             img_rgba = img.convert("RGBA")
                             img_rgba.paste(overlay, (0, 0), overlay)
                             img = img_rgba.convert("RGB")
                             draw = ImageDraw.Draw(img)
                             draw.rectangle([0, 0, w, 5], fill=COLORS[idx % len(COLORS)])
-                            draw.text((8, 7), f"{label}    t = {t * dt:4.1f} s    falls: {falls}", fill=(255, 255, 255), font=font)
-                            draw.text((8, 25), f"command: vx {cmd[0]:.1f} m/s, yaw rate {cmd[2]:+.1f} rad/s", fill=(255, 230, 120), font=font)
+                            draw.text((8, 7), f"{label}   {num_envs} robots   falls: {total_falls}", fill=(255, 255, 255), font=font)
+                            draw.text((8, 25), f"cmd: vx {cmd[0]:.1f} m/s, yaw {cmd[2]:+.2f} rad/s   t={t * dt:4.1f}s", fill=(255, 230, 120), font=font)
                             frames_k.append(np.asarray(img))
                         t += 1
             panels.append(frames_k)
-            traces.append({"rewards": np.array(rewards_k), "dones": np.array(dones_k), "dt": dt})
-            print(f"  -> {len(frames_k)} frames, falls={falls}, max_ep_ret={episode_returns(traces[-1]).max():.2f}, mean_rgb={float(np.mean(frames_k[-1])):.1f}", flush=True)
+            mr_arr = np.array(mean_ret_k, dtype=np.float64)
+            mean_returns.append(mr_arr)
+            falls_per_step.append(np.array(step_falls_k, dtype=np.int32))
+            print(f"  -> {len(frames_k)} frames, total_falls={total_falls}, final_mean_ret={mr_arr[-1]:+.2f}, max={mr_arr.max():+.2f}", flush=True)
 
-        # Composite & write BEFORE leaving `launch_simulation` (Omniverse Kit close() exits the process)
+        # Composite & write BEFORE leaving `launch_simulation` (Kit close() exits the process)
         n = min(len(p) for p in panels)
         live_h = 16 * round(h * 0.23 / 16)   # 80 px
         curve_h = 16 * round(h * 0.90 / 16)  # 320 px
-        cums = [episode_returns(tr) for tr in traces]
-        span = (min(-0.2, min(float(c.min()) for c in cums)), max(1.0, max(float(c.max()) for c in cums)))
+        span = (
+            min(-1.0, min(float(m.min()) for m in mean_returns)),
+            max(1.0, max(float(m.max()) for m in mean_returns)),
+        )
         curves_img = curve_strip(metrics, checkpoints, (curve_h, w * len(panels)), tracking)
 
         composite: list[np.ndarray] = []
         for i in range(n):
             top_cols = []
             for k, p in enumerate(panels):
-                strip = draw_return_strip(traces[k], cums[k], min(i * skip, len(cums[k]) - 1), (live_h, w), span, COLORS[k % len(COLORS)])
+                strip = draw_swarm_return_strip(
+                    mean_returns[k],
+                    falls_per_step[k],
+                    min(i * skip, len(mean_returns[k]) - 1),
+                    (live_h, w),
+                    span,
+                    COLORS[k % len(COLORS)],
+                    num_envs,
+                )
                 top_cols.append(np.concatenate([p[i], strip], axis=0))
             composite.append(np.concatenate([np.concatenate(top_cols, axis=1), curves_img], axis=0))
 
         if preview:
             Path(preview).parent.mkdir(parents=True, exist_ok=True)
-            pick = min(int(round(16.0 * real_time_fps)), len(composite) - 1)
+            pick = min(int(round(14.0 * real_time_fps)), len(composite) - 1)
             Image.fromarray(composite[pick]).save(preview)
             print(f"wrote {preview} (frame {pick})", flush=True)
         if video:
@@ -636,6 +676,7 @@ def main() -> None:
     ap.add_argument("--eval-tracking-dir", default=None, help="evaluate all model_*.pt checkpoints in this dir headless on stairs")
     ap.add_argument("--tracking-out", default=None, help="output JSON path for --eval-tracking-dir")
     ap.add_argument("--eval-envs", type=int, default=64)
+    ap.add_argument("--num-envs", type=int, default=100, help="parallel robots rendered simultaneously in each swarm panel")
     ap.add_argument("--checkpoints", nargs="+", default=None, help="3 checkpoints to render side by side")
     ap.add_argument("--metrics", default=None)
     ap.add_argument("--tracking", default=None)
@@ -644,7 +685,7 @@ def main() -> None:
     ap.add_argument("--preview", default=None)
     ap.add_argument("--size", type=int, nargs=2, default=[352, 480], metavar=("H", "W"))
     ap.add_argument("--fps", type=int, default=25)
-    ap.add_argument("--step-height", type=float, default=0.09)
+    ap.add_argument("--step-height", type=float, default=0.085)
     ap.add_argument("--seed", type=int, default=7)
     args = ap.parse_args()
     sys.argv = [sys.argv[0]]  # prevent Isaac Lab Hydra from parsing our CLI flags
@@ -655,6 +696,7 @@ def main() -> None:
     if args.checkpoints:
         render_progression(
             args.checkpoints,
+            num_envs=args.num_envs,
             metrics=args.metrics,
             tracking=args.tracking,
             video=args.video,

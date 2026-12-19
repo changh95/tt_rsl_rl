@@ -3,6 +3,9 @@
 Newest entry first. Each entry: date, phase, done / next / blocked / key numbers, related commits.
 Read order for a new session: `BRIEF.md` -> `CLAUDE.md` -> this file.
 
+## 2026-12-19 — ANYmal-D 100-robot parallel swarm 3-stage RTX progression video & GIF updated on GitHub README (branch `tt/demo-anymal-swarm-video`, merged to `main`)
+**Done**: upgraded `scripts/render_anymal_demo.py` to render **100 parallel ANYmal-D robots simultaneously per panel** on a uniform 10×10 3D pyramid-stairs stadium (zero overlap, elevated 35° tracking camera, live 100-robot mean episode-return strips + 3-plot training dashboard): `iter 1 (untrained)` (`-26.0` mean return), `iteration 351` (`214` falls, `+2.5`), `iteration 1500` (`0` falls in first 10 s / 10× fewer falls overall, `+12.0` mean return). Updated `anymal_stairs.mp4` (2.30 MB), `anymal_stairs.gif` (3.76 MB), `preview.png`, `README.md`, and `docs/porting/demo_anymal_stairs/README.md`.
+
 ## 2026-12-17 — ANYmal-D G1-style 3-stage RTX progression video & GIF updated on GitHub README (branch `tt/demo-anymal-progression-video`, merged to `main`)
 **Done**: added `scripts/render_anymal_demo.py` to evaluate all 31 saved checkpoints (`docs/porting/demo_anymal_stairs/tracking_error.json`, 64 robots × 20 s on 3D pyramid stairs: linear velocity error `0.692 → 0.181 m/s`, yaw error `0.226 → 0.127 rad/s`) and render a G1-style 3-stage side-by-side 20 s Isaac Sim 6.2 RTX progression video (`iteration 1 (untrained)` | `iteration 351` | `iteration 1500` with live per-episode return strips and the 3-plot training dashboard: `anymal_stairs.mp4` 1.85 MB, `anymal_stairs.gif` 3.99 MB, `preview.png`), updating `README.md` and `docs/porting/demo_anymal_stairs/README.md`.
 
