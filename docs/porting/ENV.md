@@ -28,8 +28,8 @@ Recorded 2026-11-10. Values marked *(pending)* are filled in once the correspond
 | onnx / onnxscript | 1.23.2 / 0.7.2 |
 | tensorboard | 2.21.0 |
 | pytest | installed in the venv |
-| rsl_rl (`RSL_RL_VERSION`) | `v5.5.2` (commit `1156331`, 2026-10-28) = newest upstream release tag (2026-11-10); `main` is +4 untagged commits (C-2). Not yet checked against the user's Isaac Lab pin. `rsl-rl-lib 5.5.2` and `rsl_rl_tt` are both installed editable from this repo (`pip install -e .`; `include = ["rsl_rl*"]` in upstream `pyproject.toml` picks up both packages without touching upstream files). |
-| Isaac Lab (`ISAACLAB_VERSION`) | unknown |
+| rsl_rl (`RSL_RL_VERSION`) | **`v6.1.0`** (commit `ed23648`, upgraded 2026-12-17 for Phase 8.7 SAC; originally `v5.5.2` during Phases 0–8.6, see `DECISIONS.md` C-2). `rsl-rl-lib 6.1.0` and `rsl_rl_tt 1.0.0` are both installed editable from this repo (`pip install -e .`; `include = ["rsl_rl*"]` in upstream `pyproject.toml` picks up both packages without touching upstream files). |
+| Isaac Lab (`ISAACLAB_VERSION`) | **`v3.0.0`** on Host A (separate Python 3.12 venv; see Host A section below) |
 
 ## Install notes (new dependencies are recorded here, BRIEF 2-7)
 ```bash
@@ -72,3 +72,4 @@ matplotlib, pandas, pyyaml, seaborn (+ contourpy, cycler, fonttools, kiwisolver,
 | ttnn / sfpi | PyPI wheel `ttnn==0.81.1` + venv-local `sfpi 7.89.0` (verified working with KMD 2.12.0 / FW 19.15.0) |
 | Host device config | Git-ignored `scripts/host_env.local.sh` (template `scripts/host_env.example.sh`), loaded by `scripts/tray_env.sh` and `.claude/hooks/tray_guard.py`; `unshare -Urm` namespace masking verified |
 | Isaac Lab / Sim (Phase 7, 2026-12-15) | Separate Python 3.12 `uv` venv under `.run/IsaacLab/.venv` (git-ignored): Isaac Lab `v3.0.0`, `torch 2.11.0+cu130`, `newton 1.6.1`, `warp-lang 1.17.0`, `isaacsim 6.2.0.0` (`--extra isaacsim`, verified with `OMNI_KIT_ACCEPT_EULA=YES`), `rsl-rl-lib 5.5.1`, `pyzmq 27.3.0`. Connects to `.venv` (Python 3.10 TTNN) over local ZeroMQ `ipc://`. |
+| `rsl_rl` / `rsl_rl_tt` (Phase 8.7 / `v1.0.0`, 2026-12-19) | `rsl-rl-lib 6.1.0` (upstream `v6.1.0`, unmodified) + `rsl_rl_tt 1.0.0` editable in `.venv`. |

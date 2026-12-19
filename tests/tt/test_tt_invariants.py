@@ -77,6 +77,13 @@ def test_ttppo_is_importable_without_a_device():
     """Importing the plugin must not open anything or import ttnn (ttnn is imported lazily when a context is created)."""
     import sys
 
+    import rsl_rl_tt
+    import rsl_rl_tt.distillation  # noqa: F401
     import rsl_rl_tt.ppo  # noqa: F401
+    import rsl_rl_tt.sac  # noqa: F401
 
+    assert rsl_rl_tt.__version__ == "1.0.0"
+    assert rsl_rl_tt.TTPPO is rsl_rl_tt.ppo.TTPPO
+    assert rsl_rl_tt.TTDistillation is rsl_rl_tt.distillation.TTDistillation
+    assert rsl_rl_tt.TTSAC is rsl_rl_tt.sac.TTSAC
     assert "ttnn" not in sys.modules

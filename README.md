@@ -1,80 +1,58 @@
 # tt_rsl_rl — rsl_rl training on Tenstorrent Blackhole (TTNN)
 
-This repository ports the **training side of [rsl_rl](https://github.com/leggedrobotics/rsl_rl)** (rollout policy
-inference, rollout storage/GAE, and full PPO / Distillation / SAC updates) to Tenstorrent Blackhole using TTNN, as a plugin
-package (`rsl_rl_tt/`) injected into the **unmodified** upstream `OnPolicyRunner` / `DistillationRunner` / `OffPolicyRunner` through its
-configuration. Environments (simulators) stay where they are (CPU or GPU).
+[![Release](https://img.shields.io/badge/release-v1.0.0-blue)](CHANGELOG.md)
+[![Upstream rsl_rl](https://img.shields.io/badge/rsl__rl-v6.1.0%20unmodified-brightgreen)](rsl_rl_tt/version_pin.py)
+[![TTNN](https://img.shields.io/badge/ttnn-0.81.1%20(Blackhole)-orange)](docs/porting/ENV.md)
+[![License](https://img.shields.io/badge/license-BSD--3--Clause-lightgrey)](LICENSE)
 
-- **Based on:** [leggedrobotics/rsl_rl](https://github.com/leggedrobotics/rsl_rl) (BSD-3-Clause; upstream `LICENSE` retained).
-  Full upstream history is preserved; remote `upstream` points to the original repository.
-- **Baseline tag:** `v6.1.0` — everything under `rsl_rl/` is byte-identical to this tag (enforced by a test); the TT
-  implementation lives in `rsl_rl_tt/`.
-- **Status / log:** [`docs/porting/PROGRESS.md`](docs/porting/PROGRESS.md) · work order:
-  [`docs/porting/BRIEF.md`](docs/porting/BRIEF.md) · decisions: [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md)
-- **Docs:** [`docs/porting/`](docs/porting/) (`ENV.md`, `UPSTREAM_MAP.md`, `UPSTREAM_SEMANTICS.md`, `TOLERANCES.md`, `PERF.md`, `POST_V1.md`, `TTNN_ISSUES.md`, `ISAAC_RUNBOOK.md`)
+`tt_rsl_rl` ports the **entire RL training side of [rsl_rl](https://github.com/leggedrobotics/rsl_rl)** (rollout policy
+inference, device storage/GAE, and full **PPO / Distillation / SAC (FlashSAC)** updates) to **Tenstorrent Blackhole**
+using TTNN, as a drop-in plugin package (`rsl_rl_tt/`) injected into the **unmodified** upstream `OnPolicyRunner` /
+`DistillationRunner` / `OffPolicyRunner` through configuration alone. Environments (CPU MuJoCo or GPU Isaac Lab) stay
+where they are.
 
-## Phase status
+- **Based on:** [leggedrobotics/rsl_rl](https://github.com/leggedrobotics/rsl_rl) (BSD-3-Clause; upstream `LICENSE` retained, full history preserved).
+- **Baseline tag:** `v6.1.0` — everything under `rsl_rl/` is byte-identical to upstream tag `v6.1.0` (enforced by tests); all Tenstorrent code lives in `rsl_rl_tt/`.
+- **Verified:** **878 tests passing** (499 host + 349 device + 30 Metal trace / bf16 suites), bidirectional checkpoints (`load()` both ways), TorchScript JIT & ONNX export, and live NVIDIA Isaac Lab `v3.0.0` runs.
+- **Docs:** [`CHANGELOG.md`](CHANGELOG.md) · [`docs/porting/PROGRESS.md`](docs/porting/PROGRESS.md) · [`DECISIONS.md`](docs/porting/DECISIONS.md) · [`PERF.md`](docs/porting/PERF.md) · [`TOLERANCES.md`](docs/porting/TOLERANCES.md) · [`POST_V1.md`](docs/porting/POST_V1.md) · [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md) · [`TTNN_ISSUES.md`](docs/porting/TTNN_ISSUES.md)
 
-| Phase | Scope | Status |
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph GPU["Environment Host (GPU Isaac Lab 3.0 / CPU MuJoCo)"]
+        SIM["Parallel Physics & Rendering<br/>(e.g. 1,024–4,096 robots on RTX 5090)"]
+        SRV["serve(env)<br/>scripts/isaac_env_server.py"]
+        SIM <--> SRV
+    end
+
+    SRV -- "obs, rew, done (ZeroMQ raw float32)<br/>0.5–1.7 ms/step (ipc:// or tcp://)" --> CLI
+    CLI -- "actions (float32)" --> SRV
+
+    subgraph TT["Training Host (Unmodified rsl_rl Runner + rsl_rl_tt Plugin)"]
+        CLI["RemoteVecEnv / Local VecEnv<br/>+ Host SAC ReplayBuffer (H-11)"]
+        RUN["OnPolicyRunner / DistillationRunner / OffPolicyRunner"]
+        CLI <--> RUN
+        subgraph BH["Tenstorrent Blackhole (1x p150a or 2x4 Galaxy Mesh)"]
+            ACT["Traced Act & Normalizers"]
+            BUF["Device RolloutStorage + GAE"]
+            UPD["Traced Fwd / VJP / Clip / TTAdam<br/>(fp32 exact or opt-in bfloat16)"]
+            ACT --> BUF --> UPD --> ACT
+        end
+        RUN <--> BH
+    end
+```
+
+- **Device-resident training:** Model weights, Adam moments, `EmpiricalNormalization`, `RolloutStorage`/GAE, PPO/Distillation/SAC forward+backward, C51 `scatter_add` projection, Polyak target critics, and Metal traces all live in Blackhole DRAM.
+- **Strict isolation & zero silent fallbacks:** Devices open exclusively through `rsl_rl_tt/device.py` inside a private `/dev/tenstorrent` mount namespace (`scripts/tt_run.sh`). Every host transfer is allow-listed and counted (`H-1`..`H-11` in [`DECISIONS.md`](docs/porting/DECISIONS.md)).
+
+## Supported algorithms & features (`v1.0.0`)
+
+| Category | Supported in `rsl_rl_tt` | Precision / Trace / Mesh |
 |---|---|---|
-| 0 | Environment, safety net, research, ADRs, device smoke + noise floors | **done** (`phase-0-done`) |
-| 1 | Reference + parity harness (host only) | **done** (`phase-1-done`) |
-| 2 | 1-chip (1×1 mesh) forward (`MLPModel`, `EmpiricalNormalization`, `GaussianDistribution`) | **done** (`phase-2-done`) |
-| 3 | 1-chip hand-written backward, device Adam, PPO update, device RolloutStorage / GAE | **done** (`phase-3-done`) |
-| 4 | 1-chip end-to-end training curves + bidirectional checkpoint & JIT/ONNX compatibility | **done** (`phase-4-done`) |
-| 5 | 1-chip performance (Metal traces, pre-allocation, bf16-split gather) | **done** (`phase-5-done`): 7.3–19.0× vs upstream CPU, [`PERF.md`](docs/porting/PERF.md) |
-| 6 | Multi-chip synchronous data parallel (`1×2`, `2×4` mesh, fp32 gather+sum collectives) | **done** (`phase-6-done`): 5.3× on 8 chips at 65,536 envs (1.47M steps/s, 69–100× vs CPU) |
-| 7 | Isaac Lab integration (ZeroMQ + raw float32 bridge, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)) | **done** (`phase-7-done` + live Isaac Lab `v3.0.0` on Host A RTX 5090 ↔ p150a: `Cartpole` / `AnymalD` / `G1` all PASS + `play.py` replay & JIT/ONNX) |
-| 8.1 | Post-v1: `HeteroscedasticGaussianDistribution` (state-dependent std) on device | **done** (`phase-8-1-done`): 1 chip, `1×2`, `2×4` |
-| 8.2 | Post-v1: Random Network Distillation (`rnd_cfg`: intrinsic reward, predictor/target on device) | **done** (`phase-8-2-done`): 1 chip, `1×2`, `2×4` (+31% / iter) |
-| 8.3 | Post-v1: Symmetry (`symmetry_cfg`: data augmentation & mirror loss for affine mirrors) | **done** (`phase-8-3-done`): 1 chip, `1×2`, `2×4` (+38% / iter at K=2) |
-| 8.4 | Post-v1: Distillation (`TTDistillation`, unmodified `DistillationRunner`) | **done** (`phase-8-4-done`): 1 chip, `1×2`, `2×4` (1.7–2.4× vs CPU e2e) |
-| 8.5 | Post-v1: `RNNModel` (GRU, LSTM) with hand-written BPTT on device | **done** (`phase-8-5-done`): 1 chip, `1×2`, `2×4` (6.2–6.8× vs CPU at 4096 envs) |
-| 0-b | Per-host device isolation + Host A (Desktop RTX 5090 + Blackhole p150a) bring-up | **done on Host A** (`phase-0b-done`): `ttnn 0.81.1` verified on KMD 2.12 / FW 19.15; Host B (QuietBox2) pending |
-| Perf | Quick-win + v2 optimizations (Split-K `dW`, `core_grid`, traced `process_env_step` & `update.prep`, collapsed `PPOLosses`, opt-in `bfloat16` + `device_rng`, ADR-0008) | **done** (merged to `main`): **1.32–1.61×** exact fp32 and **2.14–2.72×** opt-in bf16 on p150a (**710k steps/s** on 1 chip) |
-| 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
-| 8.7 | Post-v1: `SAC` / FlashSAC (`TTSAC`, `OffPolicyRunner`, `SquashedGaussianDistribution`, `QMLPModel`, MSE & C51 categorical) | **done on 1 chip** (`phase-8-7-done`): upstream `v6.1.0`, **5.6–7.4×** vs CPU at Isaac scale, traced == eager bit for bit, 3-seed e2e PASS (`cartpole`/`pendulum`/`tracking12`), checkpoints + JIT/ONNX; multi-chip pending Host B |
-
-## Performance highlights (traced fp32 HiFi4, algorithm time per iteration, 24 steps × `num_envs`)
-
-All numbers preserve full fp32 parity (`docs/porting/TOLERANCES.md`) and traced == eager bit-identity. Full breakdowns and unfavorable small-batch regimes are in [`docs/porting/PERF.md`](docs/porting/PERF.md).
-
-| `num_envs` | `hidden` | Upstream CPU (32T) | RTX 5090 (fp32 / TF32 / bf16) | Galaxy 8-chip (`2×4`) | p150a baseline | **p150a v2 fp32 (exact)** | **p150a v2 bf16+dev_rng** |
-|---:|---|---:|---:|---:|---:|---:|---:|
-| 4,096 | `[512, 256, 128]` | 3,264 ms | 84 / 69 / 66 ms | 224 ms | 440 ms | **288 ms** (341k/s, **1.53×**) | **183 ms** (536k/s, **2.40×**) |
-| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 243 / 184 / 117 ms | 408 ms | 876 ms | **665 ms** (148k/s, **1.32×**) | **409 ms** (241k/s, **2.14×**) |
-| 16,384 | `[512, 256, 128]` | 19,986 ms | 202 / 167 / 109 ms | 409 ms | 1,552 ms | **971 ms** (405k/s, **1.60×**) | **590 ms** (666k/s, **2.63×**) |
-| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 837 / 608 / 354 ms | 757 ms | 3,805 ms | **2,809 ms** (140k/s, **1.35×**) | **1,401 ms** (281k/s, **2.72×**) |
-| 65,536 | `[512, 256, 128]` | 73,224 ms | 697 / 576 / 352 ms | **1,068 ms** (1.47M/s) | 6,021 ms | **3,729 ms** (422k/s, **1.61×**) | **2,215 ms** (**710k/s, 2.72×**) |
-| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 3,177 / 2,243 / 1,278 ms | **2,376 ms** (100× CPU) | 15,752 ms | **11,531 ms** (136k/s, **1.37×**) | **5,880 ms** (267k/s, **2.68×**) |
-
-## Live Isaac Lab `v3.0.0` integration (RTX 5090 Newton ↔ Blackhole p150a over ZeroMQ `ipc://`)
-
-Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `newton 1.6.1`, `rsl-rl-lib 5.5.1`) serving 4,096 GPU environments to `rsl_rl_tt.ppo:TTPPO` on 1× Blackhole p150a (`scripts/run_phase7_isaac.sh`, [`docs/porting/ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)):
-
-| Task (4,096 envs) | Iters × Seeds | RTX 5090 GPU ref | Blackhole p150a TT | Bridge overhead | `play.py` 256-env eval + JIT/ONNX |
-|---|---|---:|---:|---:|---|
-| `Isaac-Cartpole` | 150 × 3 | 4.936 ± 0.010 (16.0 s) | **4.943** (26.7 s) **PASS** | 0.54 ms/step | **4.957** (300/300, 0 falls) |
-| `Isaac-Velocity-Flat-AnymalD` | 300 × 3 | 16.13 ± 2.72 (155 s) | **18.98** (235 s) **PASS** | 1.20 ms/step (3.7%) | **23.40** (982/1000, 246/256 timeouts) |
-| `Isaac-Velocity-Flat-G1` | 1500 × 1 | 28.37 (717 s) | **28.84** (1,256 s) **PASS** | 1.70 ms/step (4.9%) | **37.35** (1000/1000, **0 falls**) |
-
-## Quickstart (per-host setup)
-
-1. **Create `.venv`** with the pinned stack documented in [`docs/porting/ENV.md`](docs/porting/ENV.md) (Python 3.10, `torch==2.11.0+cpu`, `numpy==1.26.4`, `ttnn==0.81.1`, venv-local `sfpi 7.89.0`, `pip install -e .`).
-2. **Configure allowed devices for your host** (git-ignored; never commit machine-specific BDFs):
-   ```bash
-   cp scripts/host_env.example.sh scripts/host_env.local.sh
-   # Edit scripts/host_env.local.sh with your host's allowed /dev/tenstorrent/N -> PCI BDF mappings
-   ```
-3. **Run tests** (all device jobs go exclusively through `scripts/tt_run.sh`, which enforces private `/dev/tenstorrent` namespace masking, exclusive `flock`, and timeouts):
-   ```bash
-   source .venv/bin/activate
-   pytest tests/tt -q                                                         # host-only suite (499 tests, no device)
-   scripts/tt_run.sh --chips 0 --timeout 180 -- python -m pytest -m tt tests/tt/test_smoke_device.py -q
-   scripts/run_phase8_final.sh                                                # full Phase 8 device verification chain
-   ```
-
-**Examples:** [`examples/`](examples/README.md) — [`g1_walk/`](examples/g1_walk/README.md) (Unitree G1 walking, MuJoCo CPU + 1/8 Blackhole chips) · [`anymal_stairs/`](examples/anymal_stairs/README.md) (128–4,096 ANYmal-D robots climbing stairs in parallel, Isaac Lab 3.0 on RTX 5090 + PPO on Blackhole p150a).
+| **Algorithms** | `TTPPO`, `TTDistillation`, `TTSAC` (MSE & FlashSAC C51 categorical) | `fp32` exact (default) & opt-in `bfloat16` mixed precision; Metal trace == eager bit-for-bit |
+| **Models** | `MLPModel`, `QMLPModel` (ensemble + Polyak targets), `RNNModel` (GRU, LSTM with device BPTT), `CNNModel` (Conv2d, MaxPool2d, AvgPool) | Bidirectional `TT ↔ upstream` checkpoints, TorchScript JIT & ONNX export |
+| **Distributions & extensions** | `GaussianDistribution` (scalar/log std), `HeteroscedasticGaussianDistribution`, `SquashedGaussianDistribution`, `EmpiricalNormalization`, RND (`rnd_cfg`), Symmetry (`symmetry_cfg`) | Multi-chip data parallel (`1×2`, `2×4` mesh, fp32 gather+sum collectives) verified for PPO/RND/Symmetry/Hetero/Distillation/RNN (`CNN` & `SAC` 1-chip done, multi-chip pending Host B) |
 
 ## Demo: 1,024 ANYmal-D robots climbing stairs — RTX 5090 sim + Blackhole p150a PPO
 
@@ -103,6 +81,98 @@ Both 1-chip and 8-chip runs use the **exact same global batch** (4,096 robots ×
 | **TT 1 chip (`1×1`, Desktop p150a, opt)** | **1.46 s** | 1.05 s | **0.41 s** | **81.2** | **0.38 m/s** | **0.73 m/s** | **0.49 m/s, 0.38 rad/s** | **0** |
 
 ![1-chip vs 8-chip G1 learning curves](docs/porting/demo_g1/curves_1chip_vs_8chip.png)
+
+## Performance highlights (algorithm time per iteration, 24 steps × `num_envs`)
+
+All fp32 numbers preserve full parity (`docs/porting/TOLERANCES.md`) and traced == eager bit-identity. Full breakdowns, SAC/RNN/CNN timings, and unfavorable small-batch regimes are in [`docs/porting/PERF.md`](docs/porting/PERF.md).
+
+| `num_envs` | `hidden` | Upstream CPU (32T) | RTX 5090 (fp32 / TF32 / bf16) | Galaxy 8-chip (`2×4`) | p150a baseline | **p150a v2 fp32 (exact)** | **p150a v2 bf16+dev_rng** |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | `[512, 256, 128]` | 3,264 ms | 84 / 69 / 66 ms | 224 ms | 440 ms | **288 ms** (341k/s, **1.53×**) | **183 ms** (536k/s, **2.40×**) |
+| 4,096 | `[1024, 1024, 512]` | 16,153 ms | 243 / 184 / 117 ms | 408 ms | 876 ms | **665 ms** (148k/s, **1.32×**) | **409 ms** (241k/s, **2.14×**) |
+| 16,384 | `[512, 256, 128]` | 19,986 ms | 202 / 167 / 109 ms | 409 ms | 1,552 ms | **971 ms** (405k/s, **1.60×**) | **590 ms** (666k/s, **2.63×**) |
+| 16,384 | `[1024, 1024, 512]` | 65,174 ms | 837 / 608 / 354 ms | 757 ms | 3,805 ms | **2,809 ms** (140k/s, **1.35×**) | **1,401 ms** (281k/s, **2.72×**) |
+| 65,536 | `[512, 256, 128]` | 73,224 ms | 697 / 576 / 352 ms | **1,068 ms** (1.47M/s) | 6,021 ms | **3,729 ms** (422k/s, **1.61×**) | **2,215 ms** (**710k/s, 2.72×**) |
+| 65,536 | `[1024, 1024, 512]` | 238,472 ms | 3,177 / 2,243 / 1,278 ms | **2,376 ms** (100× CPU) | 15,752 ms | **11,531 ms** (136k/s, **1.37×**) | **5,880 ms** (267k/s, **2.68×**) |
+
+- **SAC / FlashSAC (`[512, 256, 128]`, `batch_size=2048`, 16 grad steps on p150a):** MSE `update()` **85.1 ms fp32 (6.6× CPU)** / **75.9 ms bf16 (7.4× CPU)**; C51 categorical (`K=101`) **108.4 ms fp32 (5.6× CPU)** / **96.4 ms bf16 (6.3× CPU)**.
+
+## Live Isaac Lab `v3.0.0` integration & GPU VRAM offloading
+
+Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `newton 1.6.1`, `rsl-rl-lib 5.5.1`) serving 4,096 GPU environments over ZeroMQ `ipc://` to `rsl_rl_tt.ppo:TTPPO` on 1× Blackhole p150a (`scripts/run_phase7_isaac.sh`, [`docs/porting/ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)):
+
+| Task (4,096 envs) | Iters × Seeds | RTX 5090 GPU ref | Blackhole p150a TT | Bridge overhead | `play.py` 256-env eval + JIT/ONNX |
+|---|---|---:|---:|---:|---|
+| `Isaac-Cartpole` | 150 × 3 | 4.936 ± 0.010 (16.0 s) | **4.943** (26.7 s) **PASS** | 0.54 ms/step | **4.957** (300/300, 0 falls) |
+| `Isaac-Velocity-Flat-AnymalD` | 300 × 3 | 16.13 ± 2.72 (155 s) | **18.98** (235 s) **PASS** | 1.20 ms/step (3.7%) | **23.40** (982/1000, 246/256 timeouts) |
+| `Isaac-Velocity-Flat-G1` | 1500 × 1 | 28.37 (717 s) | **28.84** (1,256 s) **PASS** | 1.70 ms/step (4.9%) | **37.35** (1000/1000, **0 falls**) |
+
+**Where offloading RL training to Blackhole frees GPU VRAM** (simulator physics + RTX stay on GPU; model weights, gradients, Adam moments, activations, and `RolloutStorage` / `ReplayBuffer` leave GPU VRAM):
+
+| Workload | Training memory offloaded from GPU VRAM | Impact on GPU sim capacity |
+|---|---|---|
+| State MLP PPO (`4,096 envs × 24 steps`, `obs=235`) | ~0.3–0.5 GB (RolloutStorage ~100 MB + autograd/cache) | Modest (5–10%); physics/RTX dominate |
+| Massive-batch MLP PPO (`65,536 envs × 24 steps`, `[1024,1024,512]`) | **~3–5 GB** | Significant headroom for more envs |
+| Vision / Camera PPO (`CNNModel`, `4,096 × 24 × 3×64×64..128×128`) | **~5–20+ GB** (image RolloutStorage + CNN backward) | High (avoids RTX-camera + RL OOM) |
+| Off-policy `SAC` (`ReplayBuffer` `2M–10M` transitions, `obs=235`) | **~4–19 GB** (upstream puts ReplayBuffer in GPU VRAM; `TTSAC` uses 0 GB GPU VRAM) | High (full VRAM left for Isaac Sim) |
+
+## Usage & Quickstart
+
+### Config injection (unmodified upstream runners)
+
+```python
+# PPO (OnPolicyRunner)
+cfg["algorithm"]["class_name"] = "rsl_rl_tt.ppo:TTPPO"
+cfg["algorithm"]["tt_cfg"] = {"mesh_shape": [1, 1], "trace": True, "dtype": "float32"}  # or "bfloat16"
+
+# Student-Teacher Distillation (DistillationRunner)
+cfg["algorithm"]["class_name"] = "rsl_rl_tt.distillation:TTDistillation"
+cfg["algorithm"]["tt_cfg"] = {"mesh_shape": [1, 1], "trace": True}
+
+# Off-Policy SAC / FlashSAC (OffPolicyRunner)
+cfg["algorithm"]["class_name"] = "rsl_rl_tt.sac:TTSAC"
+cfg["algorithm"]["tt_cfg"] = {"mesh_shape": [1, 1], "trace": True}
+```
+
+### Per-host setup & test suite
+
+1. **Create `.venv`** with the pinned stack in [`docs/porting/ENV.md`](docs/porting/ENV.md) (Python 3.10, `torch==2.11.0+cpu`, `numpy==1.26.4`, `ttnn==0.81.1`, venv-local `sfpi 7.89.0`, `pip install -e .`).
+2. **Configure allowed devices for your host** (git-ignored; never commit machine-specific BDFs):
+   ```bash
+   cp scripts/host_env.example.sh scripts/host_env.local.sh
+   # Edit scripts/host_env.local.sh with your host's allowed /dev/tenstorrent/N -> PCI BDF mappings
+   ```
+3. **Run tests** (all device jobs go exclusively through `scripts/tt_run.sh`, enforcing private `/dev/tenstorrent` namespace masking, exclusive `flock`, and timeouts):
+   ```bash
+   source .venv/bin/activate
+   pytest tests/tt -q                                                                         # host-only suite (499 tests, no device)
+   scripts/tt_run.sh --chips 0 --timeout 180 -- python -m pytest -m tt tests/tt/test_smoke_device.py -q
+   scripts/run_phase8_final.sh                                                                # full device + trace verification chain
+   ```
+
+**Examples:** [`examples/`](examples/README.md) — [`anymal_stairs/`](examples/anymal_stairs/README.md) (128–4,096 ANYmal-D robots climbing stairs in parallel, Isaac Lab 3.0 on RTX 5090 + PPO on Blackhole p150a) · [`g1_walk/`](examples/g1_walk/README.md) (Unitree G1 walking, MuJoCo CPU + 1/8 Blackhole chips).
+
+## Phase status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Environment, safety net, research, ADRs, device smoke + noise floors | **done** (`phase-0-done`) |
+| 1 | Reference + parity harness (host only) | **done** (`phase-1-done`) |
+| 2 | 1-chip (1×1 mesh) forward (`MLPModel`, `EmpiricalNormalization`, `GaussianDistribution`) | **done** (`phase-2-done`) |
+| 3 | 1-chip hand-written backward, device Adam, PPO update, device RolloutStorage / GAE | **done** (`phase-3-done`) |
+| 4 | 1-chip end-to-end training curves + bidirectional checkpoint & JIT/ONNX compatibility | **done** (`phase-4-done`) |
+| 5 | 1-chip performance (Metal traces, pre-allocation, bf16-split gather) | **done** (`phase-5-done`): 7.3–19.0× vs upstream CPU, [`PERF.md`](docs/porting/PERF.md) |
+| 6 | Multi-chip synchronous data parallel (`1×2`, `2×4` mesh, fp32 gather+sum collectives) | **done** (`phase-6-done`): 5.3× on 8 chips at 65,536 envs (1.47M steps/s, 69–100× vs CPU) |
+| 7 | Isaac Lab integration (ZeroMQ + raw float32 bridge, [`ISAAC_RUNBOOK.md`](docs/porting/ISAAC_RUNBOOK.md)) | **done** (`phase-7-isaac-done`): live Isaac Lab `v3.0.0` RTX 5090 ↔ p150a (`Cartpole` / `AnymalD` / `G1` PASS + `play.py` JIT/ONNX) |
+| 8.1 | Post-v1: `HeteroscedasticGaussianDistribution` (state-dependent std) on device | **done** (`phase-8-1-done`): 1 chip, `1×2`, `2×4` |
+| 8.2 | Post-v1: Random Network Distillation (`rnd_cfg`: intrinsic reward, predictor/target on device) | **done** (`phase-8-2-done`): 1 chip, `1×2`, `2×4` (+31% / iter) |
+| 8.3 | Post-v1: Symmetry (`symmetry_cfg`: data augmentation & mirror loss for affine mirrors) | **done** (`phase-8-3-done`): 1 chip, `1×2`, `2×4` (+38% / iter at K=2) |
+| 8.4 | Post-v1: Distillation (`TTDistillation`, unmodified `DistillationRunner`) | **done** (`phase-8-4-done`): 1 chip, `1×2`, `2×4` (1.7–2.4× vs CPU e2e) |
+| 8.5 | Post-v1: `RNNModel` (GRU, LSTM) with hand-written BPTT on device | **done** (`phase-8-5-done`): 1 chip, `1×2`, `2×4` (6.2–6.8× vs CPU at 4096 envs) |
+| 0-b | Per-host device isolation + Host A (Desktop RTX 5090 + Blackhole p150a) bring-up | **done on Host A** (`phase-0b-done`): `ttnn 0.81.1` on KMD 2.12 / FW 19.15; Host B (QuietBox2) pending |
+| Perf | Quick-win + v2 optimizations (Split-K `dW`, `core_grid`, traced `process_env_step` & `update.prep`, collapsed `PPOLosses`, opt-in `bfloat16` + `device_rng`, ADR-0008) | **done**: **1.32–1.61×** exact fp32 and **2.14–2.72×** opt-in bf16 on p150a (**710k steps/s** on 1 chip) |
+| 8.6 | Post-v1: `CNNModel` (Conv2d im2col gathers, MaxPool2d, AvgPool, checkpoints, JIT/ONNX) | **done on 1 chip** (`phase-8-6-done`): `cartpole_img` 500.0 vs 500.0; multi-chip pending Host B |
+| 8.7 | Post-v1: `SAC` / FlashSAC (`TTSAC`, `OffPolicyRunner`, `SquashedGaussianDistribution`, `QMLPModel`, MSE & C51 categorical) | **done on 1 chip** (`phase-8-7-done`): upstream `v6.1.0`, **5.6–7.4×** vs CPU at Isaac scale, traced == eager bit for bit, 3-seed e2e PASS; multi-chip pending Host B |
 
 ---
 
