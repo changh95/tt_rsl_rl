@@ -78,9 +78,12 @@ Verified end-to-end with unmodified Isaac Lab `v3.0.0` (`torch 2.11+cu130`, `new
 
 ## Demo: 1,024 ANYmal-D robots climbing stairs — RTX 5090 sim + Blackhole p150a PPO
 
-[![ANYmal-D stairs RTX playback](docs/porting/demo_anymal_stairs/anymal_stairs.gif)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)
+[![iteration 1 / iteration 351 / iteration 1500](docs/porting/demo_anymal_stairs/anymal_stairs.gif)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)
 
-1,024 parallel ANYmal-D robots (`Isaac-Velocity-Rough-AnymalD --stairs-only`, 235-dim height-scanner obs, `[512, 256, 128]` MLP) simulated on **RTX 5090** (Isaac Lab 3.0 Newton) while **Blackhole p150a** trains PPO (`bf16`, **72 ms/iter update**): **1,500 iterations (36.9 M steps) in 12.7 min**, stair curriculum **0.0 → 3.28**, deterministic 256-robot eval **14.03 reward / 933.6 steps**, replayed directly in unmodified Isaac Lab `play.py` with **Isaac Sim 6.2 RTX video** (**[MP4 (720p, 2.0 MB)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)** · [**run it yourself: `examples/anymal_stairs/`**](examples/anymal_stairs/README.md) · [curves & details](docs/porting/demo_anymal_stairs/README.md)).
+Left to right: **iteration 1** (untrained: collapses on the platform, return `-18.6`), **iteration 351** (walks onto stairs, trips and falls twice), **iteration 1500** (trots smoothly across 3D stairs following scripted forward & turning commands with **0 falls**, return `+22.5`, linear velocity error `0.692 → 0.181 m/s`).
+**[20 s RTX progression video (MP4, 1.85 MB)](docs/porting/demo_anymal_stairs/anymal_stairs.mp4)** · [**run it yourself: `examples/anymal_stairs/`**](examples/anymal_stairs/README.md) · [full details & reproduction](docs/porting/demo_anymal_stairs/README.md).
+
+1,024 parallel ANYmal-D robots (`Isaac-Velocity-Rough-AnymalD --stairs-only`, 235-dim height-scanner obs, `[512, 256, 128]` MLP) simulated on **RTX 5090** (Isaac Lab 3.0 Newton) while **Blackhole p150a** trains PPO (`bf16`, **72 ms/iter update**): **1,500 iterations (36.9 M steps) in 12.7 min**, stair curriculum **0.0 → 3.28**, deterministic 256-robot eval **14.03 reward / 933.6 steps**, rendered in **Isaac Sim 6.2 RTX** (`scripts/render_anymal_demo.py`).
 
 ![ANYmal-D 1,024-robot parallel stairs learning curves](docs/porting/demo_anymal_stairs/curves.png)
 

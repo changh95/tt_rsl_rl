@@ -1,0 +1,311 @@
+{
+  "task": "Isaac-Velocity-Rough-AnymalD (pyramid_stairs, step_height=0.09m)",
+  "schedule": [
+    {
+      "vx": 0.6,
+      "vy": 0.0,
+      "yaw_rate": 0.0,
+      "seconds": 6.0
+    },
+    {
+      "vx": 0.7,
+      "vy": 0.0,
+      "yaw_rate": 0.45,
+      "seconds": 5.0
+    },
+    {
+      "vx": 0.8,
+      "vy": 0.0,
+      "yaw_rate": -0.45,
+      "seconds": 5.0
+    },
+    {
+      "vx": 0.7,
+      "vy": 0.0,
+      "yaw_rate": 0.0,
+      "seconds": 4.0
+    }
+  ],
+  "policy": "deterministic",
+  "points": [
+    {
+      "iteration": 1,
+      "checkpoint": "model_0.pt",
+      "lin_vel_error": 0.6924786128997803,
+      "yaw_rate_error": 0.22586427554569674,
+      "fell_per_robot_minute": 0.0,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 51,
+      "checkpoint": "model_50.pt",
+      "lin_vel_error": 0.32987926721720057,
+      "yaw_rate_error": 0.29137739686561237,
+      "fell_per_robot_minute": 38.578125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 101,
+      "checkpoint": "model_100.pt",
+      "lin_vel_error": 0.6741168781276284,
+      "yaw_rate_error": 0.2104190671721704,
+      "fell_per_robot_minute": 0.984375,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 151,
+      "checkpoint": "model_150.pt",
+      "lin_vel_error": 0.679820071028131,
+      "yaw_rate_error": 0.2059326126911408,
+      "fell_per_robot_minute": 0.421875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 201,
+      "checkpoint": "model_200.pt",
+      "lin_vel_error": 0.679796700538412,
+      "yaw_rate_error": 0.19881467383739634,
+      "fell_per_robot_minute": 0.75,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 251,
+      "checkpoint": "model_250.pt",
+      "lin_vel_error": 0.6880558573731587,
+      "yaw_rate_error": 0.20037348069918004,
+      "fell_per_robot_minute": 0.046875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 301,
+      "checkpoint": "model_300.pt",
+      "lin_vel_error": 0.6657225448664931,
+      "yaw_rate_error": 0.17724979534854932,
+      "fell_per_robot_minute": 1.453125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 351,
+      "checkpoint": "model_350.pt",
+      "lin_vel_error": 0.5387775016812392,
+      "yaw_rate_error": 0.15514020735768924,
+      "fell_per_robot_minute": 7.3125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 401,
+      "checkpoint": "model_400.pt",
+      "lin_vel_error": 0.3821208463074168,
+      "yaw_rate_error": 0.14166232894033667,
+      "fell_per_robot_minute": 2.90625,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 451,
+      "checkpoint": "model_450.pt",
+      "lin_vel_error": 0.3432188784812035,
+      "yaw_rate_error": 0.16521641776396936,
+      "fell_per_robot_minute": 1.921875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 501,
+      "checkpoint": "model_500.pt",
+      "lin_vel_error": 0.3910485995648022,
+      "yaw_rate_error": 0.18567551838161686,
+      "fell_per_robot_minute": 1.21875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 551,
+      "checkpoint": "model_550.pt",
+      "lin_vel_error": 0.3057224527256422,
+      "yaw_rate_error": 0.1648936856673788,
+      "fell_per_robot_minute": 1.078125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 601,
+      "checkpoint": "model_600.pt",
+      "lin_vel_error": 0.257854158072967,
+      "yaw_rate_error": 0.14223829732565363,
+      "fell_per_robot_minute": 0.375,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 651,
+      "checkpoint": "model_650.pt",
+      "lin_vel_error": 0.24118707905450562,
+      "yaw_rate_error": 0.14278957932456282,
+      "fell_per_robot_minute": 0.46875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 701,
+      "checkpoint": "model_700.pt",
+      "lin_vel_error": 0.29012673309987164,
+      "yaw_rate_error": 0.14630712491286268,
+      "fell_per_robot_minute": 0.421875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 751,
+      "checkpoint": "model_750.pt",
+      "lin_vel_error": 0.23988260641705014,
+      "yaw_rate_error": 0.1342502660341367,
+      "fell_per_robot_minute": 0.328125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 801,
+      "checkpoint": "model_800.pt",
+      "lin_vel_error": 0.28757326042170045,
+      "yaw_rate_error": 0.14092550462719441,
+      "fell_per_robot_minute": 0.1875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 851,
+      "checkpoint": "model_850.pt",
+      "lin_vel_error": 0.21905341166257858,
+      "yaw_rate_error": 0.11425625449419022,
+      "fell_per_robot_minute": 0.0,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 901,
+      "checkpoint": "model_900.pt",
+      "lin_vel_error": 0.2221903420457259,
+      "yaw_rate_error": 0.10930062247454393,
+      "fell_per_robot_minute": 0.046875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 951,
+      "checkpoint": "model_950.pt",
+      "lin_vel_error": 0.22674040341849305,
+      "yaw_rate_error": 0.11489136100584725,
+      "fell_per_robot_minute": 0.328125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1001,
+      "checkpoint": "model_1000.pt",
+      "lin_vel_error": 0.2633461784840666,
+      "yaw_rate_error": 0.12015393987170166,
+      "fell_per_robot_minute": 0.515625,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1051,
+      "checkpoint": "model_1050.pt",
+      "lin_vel_error": 0.24523818872532077,
+      "yaw_rate_error": 0.1139314027079516,
+      "fell_per_robot_minute": 0.28125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1101,
+      "checkpoint": "model_1100.pt",
+      "lin_vel_error": 0.2514425713230422,
+      "yaw_rate_error": 0.12097694106526334,
+      "fell_per_robot_minute": 0.234375,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1151,
+      "checkpoint": "model_1150.pt",
+      "lin_vel_error": 0.23033610144120312,
+      "yaw_rate_error": 0.12303966653259656,
+      "fell_per_robot_minute": 0.046875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1201,
+      "checkpoint": "model_1200.pt",
+      "lin_vel_error": 0.27243028402865,
+      "yaw_rate_error": 0.1353241245453619,
+      "fell_per_robot_minute": 0.375,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1251,
+      "checkpoint": "model_1250.pt",
+      "lin_vel_error": 0.2109795988276601,
+      "yaw_rate_error": 0.11774630903825165,
+      "fell_per_robot_minute": 0.0,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1301,
+      "checkpoint": "model_1300.pt",
+      "lin_vel_error": 0.2592702884660362,
+      "yaw_rate_error": 0.14713075710643908,
+      "fell_per_robot_minute": 0.1875,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1351,
+      "checkpoint": "model_1350.pt",
+      "lin_vel_error": 0.2764039626596071,
+      "yaw_rate_error": 0.13965356224210626,
+      "fell_per_robot_minute": 0.140625,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1401,
+      "checkpoint": "model_1400.pt",
+      "lin_vel_error": 0.23584444101413318,
+      "yaw_rate_error": 0.1396722100684653,
+      "fell_per_robot_minute": 0.28125,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1451,
+      "checkpoint": "model_1450.pt",
+      "lin_vel_error": 0.23102907957280105,
+      "yaw_rate_error": 0.14742862024494713,
+      "fell_per_robot_minute": 0.09375,
+      "robots": 64,
+      "seconds": 20.0
+    },
+    {
+      "iteration": 1500,
+      "checkpoint": "model_1499.pt",
+      "lin_vel_error": 0.1812810630707139,
+      "yaw_rate_error": 0.12749277498880188,
+      "fell_per_robot_minute": 0.1875,
+      "robots": 64,
+      "seconds": 20.0
+    }
+  ]
+}

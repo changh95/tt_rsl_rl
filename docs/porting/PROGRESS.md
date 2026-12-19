@@ -3,6 +3,9 @@
 Newest entry first. Each entry: date, phase, done / next / blocked / key numbers, related commits.
 Read order for a new session: `BRIEF.md` -> `CLAUDE.md` -> this file.
 
+## 2026-12-17 — ANYmal-D G1-style 3-stage RTX progression video & GIF updated on GitHub README (branch `tt/demo-anymal-progression-video`, merged to `main`)
+**Done**: added `scripts/render_anymal_demo.py` to evaluate all 31 saved checkpoints (`docs/porting/demo_anymal_stairs/tracking_error.json`, 64 robots × 20 s on 3D pyramid stairs: linear velocity error `0.692 → 0.181 m/s`, yaw error `0.226 → 0.127 rad/s`) and render a G1-style 3-stage side-by-side 20 s Isaac Sim 6.2 RTX progression video (`iteration 1 (untrained)` | `iteration 351` | `iteration 1500` with live per-episode return strips and the 3-plot training dashboard: `anymal_stairs.mp4` 1.85 MB, `anymal_stairs.gif` 3.99 MB, `preview.png`), updating `README.md` and `docs/porting/demo_anymal_stairs/README.md`.
+
 ## 2026-12-17 — Phase 8.7 DONE on 1 chip (Host A p150a, branch `tt/phase-8-7-sac`, tag `phase-8-7-done`): upstream `rsl_rl v6.1.0` + `TTSAC` (SAC & FlashSAC C51)
 **Done**:
 1. Upgraded upstream `rsl_rl/` and `pyproject.toml` from `v5.5.2` to release tag **`v6.1.0`** (`ed23648`, owner-approved C-2 update), updated `rsl_rl_tt/version_pin.py`, adapted `TTPPO`/`TTDistillation` to `v6.1.0` contracts (`process_env_step` step_dict, `(loss_dict, stats_dict)`, negative `entropy_loss`, logger tags), and re-verified all 841 existing host/device/trace/bf16 tests green with zero tolerance changes.
