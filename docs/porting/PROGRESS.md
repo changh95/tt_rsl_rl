@@ -3,6 +3,9 @@
 Newest entry first. Each entry: date, phase, done / next / blocked / key numbers, related commits.
 Read order for a new session: `BRIEF.md` -> `CLAUDE.md` -> this file.
 
+## 2026-12-19 — Open-source `v1.0.0` release polish & GitHub Release (branch `tt/release-v1.0.0`, tag `v1.0.0`)
+**Done**: bumped `rsl_rl_tt.__version__ = "1.0.0"` with lazy public exports (`TTPPO`, `TTDistillation`, `TTSAC`, `open_tray_mesh`, `tt_agent_cfg`, `RemoteVecEnv`, `serve`), added `CHANGELOG.md`, polished `README.md` (badges, Mermaid architecture diagram, supported features matrix, GPU VRAM offloading breakdown, config injection snippet, demos & perf tables), updated `docs/porting/ENV.md` and `examples/README.md`, verified all local links, privacy scan, `git diff v6.1.0 -- rsl_rl/` empty, and host tests (`499 passed`), tagged `v1.0.0` and published GitHub Release.
+
 ## 2026-12-19 — ANYmal-D 100-robot parallel swarm 3-stage RTX progression video & GIF updated on GitHub README (branch `tt/demo-anymal-swarm-video`, merged to `main`)
 **Done**: upgraded `scripts/render_anymal_demo.py` to render **100 parallel ANYmal-D robots simultaneously per panel** on a uniform 10×10 3D pyramid-stairs stadium (zero overlap, elevated 35° tracking camera, live 100-robot mean episode-return strips + 3-plot training dashboard): `iter 1 (untrained)` (`-26.0` mean return), `iteration 351` (`214` falls, `+2.5`), `iteration 1500` (`0` falls in first 10 s / 10× fewer falls overall, `+12.0` mean return). Updated `anymal_stairs.mp4` (2.30 MB), `anymal_stairs.gif` (3.76 MB), `preview.png`, `README.md`, and `docs/porting/demo_anymal_stairs/README.md`.
 
